@@ -32,6 +32,30 @@ var (
 func init() {
 	mongoPool = make(chan *MongoDB, poolSize)
 }
+
+// NewMongoDB opens an independent MongoDB connection.
+func NewMongoDB(uri, database string) (*MongoDB, error) {
+	client, err := mongo.Connect(context.Background(), options.Client().ApplyURI(uri))
+	if err != nil {
+		return nil, err
+	}
+	return &MongoDB{Client: client, db: client.Database(database)}, nil
+}
+
+// EnsureCollection creates a collection if it does not already exist.
+func (m *MongoDB) EnsureCollection(name string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	err := m.db.CreateCollection(ctx, name)
+	if err == nil {
+		return nil
+	}
+	if commandErr, ok := err.(mongo.CommandError); ok && commandErr.Code == 48 {
+		return nil
+	}
+	return fmt.Errorf("create collection %s: %w", name, err)
+}
+
 func (m *MongoDB) StartSession() (mongo.Session, error) {
 	return m.Client.StartSession(options.Session())
 }
@@ -97,8 +121,7 @@ func (m *MongoDB) Disconnect() (string, error) {
 
 func (m *MongoDB) Create(data interface{}, collectionName string) (bson.M, error) {
 
-	conn := GetConnectionFromPool()
-	defer ReleaseConnectionToPool(conn)
+	conn := m
 
 	// log.Println("MongoDB | Create | Data: ", data, " | Collection: ", collectionName)
 	collection := conn.db.Collection(collectionName)
@@ -114,8 +137,7 @@ func (m *MongoDB) Create(data interface{}, collectionName string) (bson.M, error
 }
 
 func (m *MongoDB) CreateWithTTL(data interface{}, collectionName string, ttlMinutes int) (bson.M, error) {
-	conn := GetConnectionFromPool()
-	defer ReleaseConnectionToPool(conn)
+	conn := m
 
 	// log.Println("MongoDB | Create With TTL | Data: ", data, " | Collection: ", collectionName)
 	collection := conn.db.Collection(collectionName)
@@ -141,8 +163,7 @@ func (m *MongoDB) CreateWithTTL(data interface{}, collectionName string, ttlMinu
 }
 
 func (m *MongoDB) FindOne(data interface{}, collectionName string) (bson.M, error) {
-	conn := GetConnectionFromPool()
-	defer ReleaseConnectionToPool(conn)
+	conn := m
 	// log.Println("MongoDB | FindOne | Data: ", data, " | Collection: ", collectionName)
 	collection := conn.db.Collection(collectionName)
 	filter := data
@@ -157,8 +178,7 @@ func (m *MongoDB) FindOne(data interface{}, collectionName string) (bson.M, erro
 }
 
 func (m *MongoDB) FindAllWithPagination(query interface{}, page int, collectionName string) (int64, int, []bson.M, error) {
-	conn := GetConnectionFromPool()
-	defer ReleaseConnectionToPool(conn)
+	conn := m
 	collection := conn.db.Collection(collectionName)
 	const pageSize = 10
 	if page < 1 {
@@ -202,8 +222,7 @@ func (m *MongoDB) FindAllWithPagination(query interface{}, page int, collectionN
 }
 
 func (m *MongoDB) Update(query interface{}, update interface{}, collectionName string) (string, error) {
-	conn := GetConnectionFromPool()
-	defer ReleaseConnectionToPool(conn)
+	conn := m
 	collection := conn.db.Collection(collectionName)
 	updateData := bson.M{"$set": update}
 
@@ -218,8 +237,7 @@ func (m *MongoDB) Update(query interface{}, update interface{}, collectionName s
 // UpdateWithOperators performs an update using MongoDB operators directly (e.g., $addToSet, $push, $pull)
 // without wrapping them in $set. Use this when you need to use update operators.
 func (m *MongoDB) UpdateWithOperators(query interface{}, update interface{}, collectionName string) (string, error) {
-	conn := GetConnectionFromPool()
-	defer ReleaseConnectionToPool(conn)
+	conn := m
 	collection := conn.db.Collection(collectionName)
 
 	res, e := collection.UpdateOne(context.Background(), query, update)
@@ -230,8 +248,7 @@ func (m *MongoDB) UpdateWithOperators(query interface{}, update interface{}, col
 }
 
 func (m *MongoDB) UpdateAndIncrement(query interface{}, update bson.M, incMap interface{}, setData bson.M, collectionName string) (string, error) {
-	conn := GetConnectionFromPool()
-	defer ReleaseConnectionToPool(conn)
+	conn := m
 	collection := conn.db.Collection(collectionName)
 	updateData := bson.M{"$push": update, "$inc": incMap, "$set": setData}
 
@@ -244,8 +261,7 @@ func (m *MongoDB) UpdateAndIncrement(query interface{}, update bson.M, incMap in
 }
 
 func (m *MongoDB) UpdateOrCreate(query interface{}, update interface{}, collectionName string) interface{} {
-	conn := GetConnectionFromPool()
-	defer ReleaseConnectionToPool(conn)
+	conn := m
 	collection := conn.db.Collection(collectionName)
 	updateData := bson.M{"$set": update}
 	res, err := collection.UpdateOne(context.Background(), query, updateData, options.Update().SetUpsert(true))
@@ -265,8 +281,7 @@ func (m *MongoDB) UpdateOrCreate(query interface{}, update interface{}, collecti
 }
 
 func (m *MongoDB) Delete(data interface{}, collectionName string) (bool, error) {
-	conn := GetConnectionFromPool()
-	defer ReleaseConnectionToPool(conn)
+	conn := m
 	collection := conn.db.Collection(collectionName)
 	_, err := collection.DeleteOne(context.Background(), data)
 	if err != nil {
@@ -279,8 +294,7 @@ func (m *MongoDB) Delete(data interface{}, collectionName string) (bool, error) 
 
 func (m *MongoDB) FindRecentDocument(query interface{}, collectionName string) (interface{}, error) {
 
-	conn := GetConnectionFromPool()
-	defer ReleaseConnectionToPool(conn)
+	conn := m
 	collection := conn.db.Collection(collectionName)
 	resultInterface := map[string]interface{}{}
 	// log.Println("Find Recent Document Query:", query, " | Collection: ", collectionName)
@@ -302,8 +316,7 @@ func (m *MongoDB) FindRecentDocument(query interface{}, collectionName string) (
 }
 
 func (m *MongoDB) ValidateIndexing(collectionName string, indexKeys interface{}) error {
-	conn := GetConnectionFromPool()
-	defer ReleaseConnectionToPool(conn)
+	conn := m
 	collection := conn.db.Collection(collectionName)
 	indexView, e := collection.Indexes().List(context.Background())
 	if e != nil {
@@ -327,8 +340,7 @@ func (m *MongoDB) ValidateIndexing(collectionName string, indexKeys interface{})
 }
 
 func (m *MongoDB) ValidateUniqueIndexing(collectionName string, indexKeys interface{}) error {
-	conn := GetConnectionFromPool()
-	defer ReleaseConnectionToPool(conn)
+	conn := m
 	collection := conn.db.Collection(collectionName)
 	indexView, e := collection.Indexes().List(context.Background())
 	//first check if the index exist
@@ -373,8 +385,7 @@ func (m *MongoDB) ValidateUniqueIndexing(collectionName string, indexKeys interf
 }
 
 func (m *MongoDB) ValidateIndexingTTL(collectionName string, indexKeys bson.D, ttlMinutes int) error {
-	conn := GetConnectionFromPool()
-	defer ReleaseConnectionToPool(conn)
+	conn := m
 	collection := conn.db.Collection(collectionName)
 	indexView, err := collection.Indexes().List(context.Background())
 	if err != nil {

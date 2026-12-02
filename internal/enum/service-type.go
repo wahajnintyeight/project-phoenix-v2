@@ -16,5 +16,9 @@ const (
 
 // String provides the string representation of the ServiceType for easier debugging and logging
 func (st ServiceType) String() string {
-	return [...]string{"APIGateway", "Location"}[st]
+	names := [...]string{"APIGateway", "Location", "DataCommunicator", "SocketService", "APIGatewayGRPC", "SSEService", "WorkerService", "ScraperService"}
+	if st < 0 || int(st) >= len(names) {
+		return "Unknown"
+	}
+	return names[st]
 }

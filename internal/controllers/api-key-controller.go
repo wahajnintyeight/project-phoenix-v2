@@ -3,12 +3,14 @@ package controllers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"project-phoenix/v2/internal/cache"
 	"project-phoenix/v2/internal/db"
 	"project-phoenix/v2/internal/model"
+	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -20,6 +22,48 @@ import (
 
 type APIKeyController struct {
 	DB db.DBInterface
+}
+
+var apiKeyDBOnce sync.Once
+var apiKeyDB db.DBInterface
+var apiKeyDBErr error
+
+func (c *APIKeyController) keyDatabases() ([]db.DBInterface, error) {
+	apiKeyDBOnce.Do(func() {
+		uri := os.Getenv("API_KEY_MONGO_URI")
+		if uri == "" {
+			return
+		}
+		name := os.Getenv("API_KEY_MONGO_DB_NAME")
+		if name == "" {
+			name = os.Getenv("MONGO_DB_NAME")
+		}
+		apiKeyDB, apiKeyDBErr = db.NewMongoDB(uri, name)
+	})
+	if apiKeyDBErr != nil {
+		return nil, apiKeyDBErr
+	}
+	if apiKeyDB == nil {
+		return []db.DBInterface{c.DB}, nil
+	}
+	return []db.DBInterface{apiKeyDB, c.DB}, nil
+}
+
+func (c *APIKeyController) databaseForKey(query bson.M) (db.DBInterface, error) {
+	databases, err := c.keyDatabases()
+	if err != nil {
+		return nil, err
+	}
+	for _, database := range databases {
+		_, err = database.FindOne(query, c.GetCollectionName())
+		if err == nil {
+			return database, nil
+		}
+		if !errors.Is(err, mongo.ErrNoDocuments) {
+			return nil, err
+		}
+	}
+	return nil, mongo.ErrNoDocuments
 }
 
 type APIKeyStats struct {
@@ -49,9 +93,21 @@ func (c *APIKeyController) PerformIndexing() error {
 		return nil
 	}
 
+	databases, err := c.keyDatabases()
+	if err != nil {
+		return err
+	}
+	indexDB := databases[0]
+	if mongoDB, ok := indexDB.(*db.MongoDB); ok {
+		for _, name := range []string{c.GetCollectionName(), "repo_references"} {
+			if err := mongoDB.EnsureCollection(name); err != nil {
+				return err
+			}
+		}
+	}
 	// Create unique index on key_value
 	uniqueIndex := bson.D{{Key: "key_value", Value: 1}}
-	if err := c.DB.ValidateUniqueIndexing(c.GetCollectionName(), uniqueIndex); err != nil {
+	if err := indexDB.ValidateUniqueIndexing(c.GetCollectionName(), uniqueIndex); err != nil {
 		log.Println("Error creating unique index on key_value:", err)
 		return err
 	}
@@ -66,7 +122,7 @@ func (c *APIKeyController) PerformIndexing() error {
 	}
 
 	for _, index := range indexes {
-		if err := c.DB.ValidateIndexing(c.GetCollectionName(), index); err != nil {
+		if err := indexDB.ValidateIndexing(c.GetCollectionName(), index); err != nil {
 			log.Println("Error creating index:", err)
 			return err
 		}
@@ -74,7 +130,7 @@ func (c *APIKeyController) PerformIndexing() error {
 
 	// Keep only the API key relationship and file URL indexed in this
 	// collection; legacy metadata indexes are removed by the migration script.
-	if err := c.DB.ValidateIndexing("repo_references", bson.D{{Key: "api_key_id", Value: 1}, {Key: "file_url", Value: 1}}); err != nil {
+	if err := indexDB.ValidateIndexing("repo_references", bson.D{{Key: "api_key_id", Value: 1}, {Key: "file_url", Value: 1}}); err != nil {
 		log.Println("Error creating index on repo_references:", err)
 		return err
 	}
@@ -84,7 +140,14 @@ func (c *APIKeyController) PerformIndexing() error {
 
 // Create inserts a new API key into the database
 func (c *APIKeyController) Create(key *model.APIKey) (primitive.ObjectID, error) {
-	result, err := c.DB.Create(key, c.GetCollectionName())
+	if os.Getenv("API_KEY_MONGO_URI") == "" {
+		return primitive.NilObjectID, fmt.Errorf("API_KEY_MONGO_URI is required to create API keys")
+	}
+	databases, err := c.keyDatabases()
+	if err != nil {
+		return primitive.NilObjectID, err
+	}
+	result, err := databases[0].Create(key, c.GetCollectionName())
 	if err != nil {
 		return primitive.NilObjectID, err
 	}
@@ -101,7 +164,11 @@ func (c *APIKeyController) Create(key *model.APIKey) (primitive.ObjectID, error)
 
 // FindOne retrieves a single API key matching the query
 func (c *APIKeyController) FindOne(query bson.M) (*model.APIKey, error) {
-	result, err := c.DB.FindOne(query, c.GetCollectionName())
+	database, err := c.databaseForKey(query)
+	if err != nil {
+		return nil, err
+	}
+	result, err := database.FindOne(query, c.GetCollectionName())
 	if err != nil {
 		return nil, err
 	}
@@ -141,30 +208,32 @@ func (c *APIKeyController) FindByStatus(status string) ([]*model.APIKey, error) 
 }
 
 func (c *APIKeyController) findAllByQuery(query bson.M) ([]*model.APIKey, error) {
-	totalPages, _, results, err := c.DB.FindAllWithPagination(query, 1, c.GetCollectionName())
+	databases, err := c.keyDatabases()
 	if err != nil {
 		return nil, err
 	}
-
 	var apiKeys []*model.APIKey
-	appendResults := func(pageResults []bson.M) {
-		for _, result := range pageResults {
-			var apiKey model.APIKey
-			bsonBytes, _ := bson.Marshal(result)
-			if err := bson.Unmarshal(bsonBytes, &apiKey); err != nil {
-				continue
+	for _, database := range databases {
+		for page := 1; ; page++ {
+			totalPages, _, results, err := database.FindAllWithPagination(query, page, c.GetCollectionName())
+			if err != nil {
+				return nil, err
 			}
-			apiKeys = append(apiKeys, &apiKey)
+			for _, result := range results {
+				var key model.APIKey
+				data, err := bson.Marshal(result)
+				if err != nil {
+					return nil, err
+				}
+				if err := bson.Unmarshal(data, &key); err != nil {
+					return nil, err
+				}
+				apiKeys = append(apiKeys, &key)
+			}
+			if int64(page) >= totalPages {
+				break
+			}
 		}
-	}
-
-	appendResults(results)
-	for page := 2; page <= int(totalPages); page++ {
-		_, _, pageResults, err := c.DB.FindAllWithPagination(query, page, c.GetCollectionName())
-		if err != nil {
-			return nil, err
-		}
-		appendResults(pageResults)
 	}
 
 	return apiKeys, nil
@@ -172,38 +241,15 @@ func (c *APIKeyController) findAllByQuery(query bson.M) ([]*model.APIKey, error)
 
 // FindByStatusWithReferences retrieves all API keys with a specific status (repo references NOT populated for performance)
 func (c *APIKeyController) FindByStatusWithReferences(status string) ([]*model.APIKeyWithReferences, error) {
-	query := bson.M{"status": status}
-	totalPages, _, results, err := c.DB.FindAllWithPagination(query, 1, c.GetCollectionName())
+	keys, err := c.FindByStatus(status)
 	if err != nil {
 		return nil, err
 	}
-
-	var apiKeys []*model.APIKeyWithReferences
-	appendResults := func(pageResults []bson.M) {
-		for _, result := range pageResults {
-			var apiKey model.APIKey
-			bsonBytes, _ := bson.Marshal(result)
-			if err := bson.Unmarshal(bsonBytes, &apiKey); err != nil {
-				continue
-			}
-
-			apiKeyWithRefs := &model.APIKeyWithReferences{
-				APIKey: apiKey,
-			}
-			apiKeys = append(apiKeys, apiKeyWithRefs)
-		}
+	var results []*model.APIKeyWithReferences
+	for _, key := range keys {
+		results = append(results, &model.APIKeyWithReferences{APIKey: *key})
 	}
-
-	appendResults(results)
-	for page := 2; page <= int(totalPages); page++ {
-		_, _, pageResults, err := c.DB.FindAllWithPagination(query, page, c.GetCollectionName())
-		if err != nil {
-			return nil, err
-		}
-		appendResults(pageResults)
-	}
-
-	return apiKeys, nil
+	return results, nil
 }
 
 // FindPendingKeys retrieves all API keys with Pending status
@@ -213,34 +259,7 @@ func (c *APIKeyController) FindPendingKeys() ([]*model.APIKey, error) {
 
 // FindAll retrieves all API keys from the database
 func (c *APIKeyController) FindAll() ([]*model.APIKey, error) {
-	query := bson.M{}
-	totalPages, _, results, err := c.DB.FindAllWithPagination(query, 1, c.GetCollectionName())
-	if err != nil {
-		return nil, err
-	}
-
-	var apiKeys []*model.APIKey
-	appendResults := func(pageResults []bson.M) {
-		for _, result := range pageResults {
-			var apiKey model.APIKey
-			bsonBytes, _ := bson.Marshal(result)
-			if err := bson.Unmarshal(bsonBytes, &apiKey); err != nil {
-				continue
-			}
-			apiKeys = append(apiKeys, &apiKey)
-		}
-	}
-
-	appendResults(results)
-	for page := 2; page <= int(totalPages); page++ {
-		_, _, pageResults, err := c.DB.FindAllWithPagination(query, page, c.GetCollectionName())
-		if err != nil {
-			return nil, err
-		}
-		appendResults(pageResults)
-	}
-
-	return apiKeys, nil
+	return c.findAllByQuery(bson.M{})
 }
 
 // FindAllWithPagination retrieves API keys with pagination
@@ -326,10 +345,19 @@ func (c *APIKeyController) FindAllWithPaginationAndReferences(query bson.M, page
 
 // FindRepoReferencesByKeyID fetches all repo references linked to a specific API key
 func (c *APIKeyController) FindRepoReferencesByKeyID(keyID primitive.ObjectID) ([]*model.RepoReference, error) {
-	dbConn := db.GetConnectionFromPool()
-	defer db.ReleaseConnectionToPool(dbConn)
-
-	collection := dbConn.Client.Database(os.Getenv("MONGO_DB_NAME")).Collection("repo_references")
+	database, err := c.databaseForKey(bson.M{"_id": keyID})
+	if err != nil {
+		return nil, err
+	}
+	dbConn, ok := database.(*db.MongoDB)
+	if !ok {
+		return nil, fmt.Errorf("database is not MongoDB")
+	}
+	name := os.Getenv("MONGO_DB_NAME")
+	if database == apiKeyDB && os.Getenv("API_KEY_MONGO_DB_NAME") != "" {
+		name = os.Getenv("API_KEY_MONGO_DB_NAME")
+	}
+	collection := dbConn.Client.Database(name).Collection("repo_references")
 	ctx := context.Background()
 
 	cursor, err := collection.Find(ctx, bson.M{"api_key_id": keyID})
@@ -359,7 +387,11 @@ func (c *APIKeyController) FindRepoReferencesByKeyID(keyID primitive.ObjectID) (
 // Update updates an API key by ID
 func (c *APIKeyController) Update(id primitive.ObjectID, update bson.M) error {
 	query := bson.M{"_id": id}
-	_, err := c.DB.Update(query, update, c.GetCollectionName())
+	database, err := c.databaseForKey(query)
+	if err != nil {
+		return err
+	}
+	_, err = database.Update(query, update, c.GetCollectionName())
 	if err == nil {
 		if _, hasStatus := update["status"]; hasStatus {
 			c.invalidateActiveValidProviderCountsCache()
@@ -491,7 +523,11 @@ func (c *APIKeyController) UpdateNotifiedAt(id primitive.ObjectID) error {
 func (c *APIKeyController) UpdateLastSeen(keyValue string) error {
 	query := bson.M{"key_value": keyValue}
 	update := bson.M{"last_seen_at": time.Now()}
-	_, err := c.DB.Update(query, update, c.GetCollectionName())
+	database, err := c.databaseForKey(query)
+	if err != nil {
+		return err
+	}
+	_, err = database.Update(query, update, c.GetCollectionName())
 	return err
 }
 
@@ -500,7 +536,10 @@ func (c *APIKeyController) UpdateLastSeen(keyValue string) error {
 func (c *APIKeyController) UpsertByKeyValue(key *model.APIKey) (primitive.ObjectID, bool, error) {
 	// First check if key exists
 	existingKey, err := c.FindByKeyValue(key.KeyValue)
-	isNew := err != nil // If error (not found), it's new
+	if err != nil && !errors.Is(err, mongo.ErrNoDocuments) {
+		return primitive.NilObjectID, false, err
+	}
+	isNew := errors.Is(err, mongo.ErrNoDocuments)
 
 	if isNew {
 		// Create new key
@@ -537,13 +576,18 @@ func (c *APIKeyController) AddRepoReference(keyID primitive.ObjectID, ref *model
 		return fmt.Errorf("repo reference file URL is required")
 	}
 
+	database, err := c.databaseForKey(bson.M{"_id": keyID})
+	if err != nil {
+		return err
+	}
+
 	// Check if this reference already exists for this API key
 	existingRefQuery := bson.M{
 		"api_key_id": keyID,
 		"file_url":   ref.FileURL,
 	}
 
-	existingRef, err := c.DB.FindOne(existingRefQuery, "repo_references")
+	existingRef, err := database.FindOne(existingRefQuery, "repo_references")
 	if err == nil && existingRef != nil {
 		// Reference already exists, check if it's already in the API key's repo_refs array
 		var existingRefID primitive.ObjectID
@@ -561,18 +605,18 @@ func (c *APIKeyController) AddRepoReference(keyID primitive.ObjectID, ref *model
 				"repo_refs": existingRefID,
 			},
 		}
-		_, err = c.DB.UpdateWithOperators(keyQuery, update, c.GetCollectionName())
+		_, err = database.UpdateWithOperators(keyQuery, update, c.GetCollectionName())
 		return err
 	}
 
 	// Create the repository reference (it doesn't exist yet)
 	ref.APIKeyID = keyID
-	result, err := c.DB.Create(ref, "repo_references")
+	result, err := database.Create(ref, "repo_references")
 	if err != nil {
 		// Check if it's a duplicate key error (race condition)
 		if mongo.IsDuplicateKeyError(err) {
 			// Another goroutine created it, fetch and add to array
-			existingRef, fetchErr := c.DB.FindOne(existingRefQuery, "repo_references")
+			existingRef, fetchErr := database.FindOne(existingRefQuery, "repo_references")
 			if fetchErr != nil {
 				return fetchErr
 			}
@@ -591,7 +635,7 @@ func (c *APIKeyController) AddRepoReference(keyID primitive.ObjectID, ref *model
 					"repo_refs": existingRefID,
 				},
 			}
-			_, err = c.DB.UpdateWithOperators(keyQuery, update, c.GetCollectionName())
+			_, err = database.UpdateWithOperators(keyQuery, update, c.GetCollectionName())
 			return err
 		}
 		return err
@@ -612,7 +656,7 @@ func (c *APIKeyController) AddRepoReference(keyID primitive.ObjectID, ref *model
 			"repo_refs": refID,
 		},
 	}
-	_, err = c.DB.UpdateWithOperators(query, update, c.GetCollectionName())
+	_, err = database.UpdateWithOperators(query, update, c.GetCollectionName())
 	return err
 }
 
@@ -742,7 +786,11 @@ func (c *APIKeyController) DeleteOldestValidKeys(keepCount int) error {
 	// Delete the oldest keys
 	for i := 0; i < deleteCount; i++ {
 		query := bson.M{"_id": validKeys[i].ID}
-		_, err := c.DB.Delete(query, c.GetCollectionName())
+		database, err := c.databaseForKey(query)
+		if err != nil {
+			return err
+		}
+		_, err = database.Delete(query, c.GetCollectionName())
 		if err != nil {
 			log.Printf("Error deleting key %s: %v", validKeys[i].ID.Hex(), err)
 			continue
