@@ -23,7 +23,7 @@ func (v *MiMoValidator) GetProviderName() string {
 }
 
 func (v *MiMoValidator) Validate(keyValue string, correlationID string) (string, map[string]interface{}, error) {
-	modelName := "mimo-v2.5"
+	modelName := "mimo-v2.6-flash"
 	body, err := json.Marshal(map[string]interface{}{
 		"model":      modelName,
 		"max_tokens": 1,
