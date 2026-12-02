@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -121,7 +122,7 @@ func (b *BaseValidator) ExecuteRequestWithRetry(req *http.Request, correlationID
 
 		// Determine status from response
 		status := b.DetermineStatusFromResponse(resp)
-		helper.LogInfo(ctx, "Provider API response: HTTP %d, determined status: %s", resp.StatusCode, status)
+		log.Printf("Validator response: host=%s HTTP=%d status=%s correlation_id=%s", req.URL.Hostname(), resp.StatusCode, status, correlationID)
 
 		// Retry on 5xx errors
 		if resp.StatusCode >= 500 && resp.StatusCode < 600 && attempt < maxRetries {
@@ -190,7 +191,7 @@ func (b *BaseValidator) DetermineStatusFromResponse(resp *http.Response) string 
 	switch {
 	case resp.StatusCode == 200:
 		return model.StatusValid
-	case resp.StatusCode == 401 || resp.StatusCode == 403 || resp.StatusCode == 429 || resp.StatusCode == 400:
+	case resp.StatusCode == http.StatusUnauthorized:
 		return model.StatusInvalid
 	default:
 		return model.StatusError

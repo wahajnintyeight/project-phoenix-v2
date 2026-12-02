@@ -257,11 +257,11 @@ func (h *VerifierHandler) RunValidationCycle(broker interface{}) error {
 	}
 
 	if len(pendingKeys) == 0 {
-		helper.LogInfo(ctx, "No pending keys to validate")
+		log.Printf("Validation cycle: pending=0 correlation_id=%s", correlationID)
 		return nil
 	}
 
-	helper.LogInfo(ctx, "Found %d pending keys to validate", len(pendingKeys))
+	log.Printf("Validation cycle: pending=%d correlation_id=%s", len(pendingKeys), correlationID)
 
 	// Validate keys concurrently
 	var wg sync.WaitGroup
@@ -468,8 +468,10 @@ func (h *VerifierHandler) RunRevalidationCycle(broker interface{}) error {
 			// Re-validate the key
 			helper.LogInfo(keyCtx, "Re-validating key %s for provider: %s", k.ID.Hex(), k.Provider)
 			newStatus, credits, err := h.ValidateKeyWithCredits(k, correlationID)
-			if err != nil {
-				helper.LogError(keyCtx, "Re-validation error for key %s", err, k.ID.Hex())
+			if err != nil || newStatus == model.StatusError {
+				if err != nil {
+					helper.LogError(keyCtx, "Re-validation error for key %s", err, k.ID.Hex())
+				}
 				// Don't change status on error during re-validation
 				return
 			}

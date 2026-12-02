@@ -317,3 +317,18 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
 }
+
+func TestDetermineStatusFromResponse(t *testing.T) {
+	for _, tc := range []struct {
+		code int
+		want string
+	}{
+		{200, model.StatusValid}, {401, model.StatusInvalid},
+		{400, model.StatusError}, {403, model.StatusError}, {429, model.StatusError}, {500, model.StatusError},
+	} {
+		got := NewBaseValidator(false).DetermineStatusFromResponse(&http.Response{StatusCode: tc.code})
+		if got != tc.want {
+			t.Errorf("HTTP %d: got %s, want %s", tc.code, got, tc.want)
+		}
+	}
+}
