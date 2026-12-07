@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"project-phoenix/v2/internal/broker"
 	"project-phoenix/v2/internal/controllers"
 	"project-phoenix/v2/internal/enum"
@@ -14,6 +15,7 @@ import (
 	internal "project-phoenix/v2/internal/service-configs"
 	"project-phoenix/v2/pkg/helper"
 	"project-phoenix/v2/pkg/service"
+	"project-phoenix/v2/pkg/service/socketservice/webcam"
 	"reflect"
 	"sync"
 	"time"
@@ -40,6 +42,7 @@ type SocketService struct {
 	subscribedServices []internal.SubscribedServices
 	brokerObj          microBroker.Broker
 	socketObj          *websocket.Conn
+	webcamBridge       *webcam.Bridge
 }
 
 // Room struct to manage clients
@@ -52,6 +55,10 @@ const (
 	MaxRetries  = 6
 	RetryDelay  = 2 * time.Second
 	serviceName = "location-service"
+
+	// webcamRoomID is the single room viewers of the personal webcam feed
+	// join. Separate from the per-trip/per-clipboard rooms above.
+	webcamRoomID = "webcam-live"
 )
 
 var rooms = make(map[string]*Room)
@@ -220,6 +227,12 @@ func (ss *SocketService) HandleConnections(w http.ResponseWriter, r *http.Reques
 			case "sendRoomMessage":
 				log.Println("Send Room Message Event Fetched")
 				ss.handleSendRoomMessage(conn, msg)
+			case "joinWebcamRoom":
+				log.Println("Join Webcam Room Event Received")
+				ss.handleJoinWebcamRoom(conn, msg)
+			case "webcamControl":
+				log.Println("Webcam Control Event Received")
+				ss.handleWebcamControl(conn, msg)
 			default:
 				log.Println("No Action Found", action)
 			}
@@ -411,6 +424,131 @@ func getSocketRoom(userId string, tripId string) string {
 	return roomName
 }
 
+// --- Personal webcam live feed (binary WS frames, token-gated room) ---
+
+// initWebcamBridge connects the personal webcam frames/control bridge. It
+// logs and continues without it on failure -- this is a side project riding
+// on the same broker, not a reason to fail socket-service startup.
+func (ss *SocketService) initWebcamBridge() {
+	framesQueue := os.Getenv("WEBCAM_FRAMES_QUEUE")
+	if framesQueue == "" {
+		framesQueue = "webcam.frames"
+	}
+	controlQueue := os.Getenv("WEBCAM_CONTROL_QUEUE")
+	if controlQueue == "" {
+		controlQueue = "webcam.control"
+	}
+	b, err := webcam.Connect(broker.ReturnRabbitMQConnString(), framesQueue, controlQueue, ss.broadcastWebcamFrame)
+	if err != nil {
+		log.Println("webcam bridge: not starting (connect failed):", err)
+		return
+	}
+	ss.webcamBridge = b
+	log.Println("webcam bridge: connected, frames=", framesQueue, "control=", controlQueue)
+}
+
+// broadcastWebcamFrame pushes one JPEG frame as a binary WS message to
+// every client currently in the webcam room. Called from the bridge's
+// consumer goroutine, so it must not block on a slow/dead client for long.
+func (ss *SocketService) broadcastWebcamFrame(frame []byte) {
+	room, exists := rooms[webcamRoomID]
+	if !exists {
+		return
+	}
+	room.mu.Lock()
+	defer room.mu.Unlock()
+	for client := range room.clients {
+		if err := client.WriteMessage(websocket.BinaryMessage, frame); err != nil {
+			log.Println("webcam: frame write error:", err)
+		}
+	}
+}
+
+func (ss *SocketService) isInWebcamRoom(conn *websocket.Conn) bool {
+	room, exists := rooms[webcamRoomID]
+	if !exists {
+		return false
+	}
+	room.mu.Lock()
+	defer room.mu.Unlock()
+	_, ok := room.clients[conn]
+	return ok
+}
+
+// handleJoinWebcamRoom expects {"action":"joinWebcamRoom","data":{"token":"..."}}.
+// Only a connection that joins with the correct WEBCAM_TOKEN starts
+// receiving binary frame messages or is allowed to send webcamControl.
+func (ss *SocketService) handleJoinWebcamRoom(conn *websocket.Conn, msg map[string]interface{}) {
+	dat, e := helper.StructToMap(msg)
+	if e != nil {
+		log.Println("webcam: error parsing join message:", e)
+		return
+	}
+	data, _ := dat["data"].(map[string]interface{})
+	token, _ := data["token"].(string)
+
+	expected := os.Getenv("WEBCAM_TOKEN")
+	if expected == "" || token != expected {
+		conn.WriteJSON(map[string]interface{}{
+			"action": "webcamJoinResult",
+			"data":   map[string]interface{}{"ok": false, "error": "invalid token"},
+		})
+		return
+	}
+
+	ss.JoinRoom(webcamRoomID, conn)
+	conn.WriteJSON(map[string]interface{}{
+		"action": "webcamJoinResult",
+		"data":   map[string]interface{}{"ok": true},
+	})
+}
+
+// handleWebcamControl expects {"action":"webcamControl","data":{"action":"pause"|"resume"}}.
+// Only clients that already joined the (token-gated) webcam room may send this.
+func (ss *SocketService) handleWebcamControl(conn *websocket.Conn, msg map[string]interface{}) {
+	if !ss.isInWebcamRoom(conn) {
+		conn.WriteJSON(map[string]interface{}{
+			"action": "webcamControlResult",
+			"data":   map[string]interface{}{"ok": false, "error": "join webcam room first"},
+		})
+		return
+	}
+
+	dat, e := helper.StructToMap(msg)
+	if e != nil {
+		log.Println("webcam: error parsing control message:", e)
+		return
+	}
+	data, _ := dat["data"].(map[string]interface{})
+	action, _ := data["action"].(string)
+
+	if action != "pause" && action != "resume" {
+		conn.WriteJSON(map[string]interface{}{
+			"action": "webcamControlResult",
+			"data":   map[string]interface{}{"ok": false, "error": `action must be "pause" or "resume"`},
+		})
+		return
+	}
+	if ss.webcamBridge == nil {
+		conn.WriteJSON(map[string]interface{}{
+			"action": "webcamControlResult",
+			"data":   map[string]interface{}{"ok": false, "error": "webcam bridge not connected"},
+		})
+		return
+	}
+	if err := ss.webcamBridge.PublishControl(action); err != nil {
+		conn.WriteJSON(map[string]interface{}{
+			"action": "webcamControlResult",
+			"data":   map[string]interface{}{"ok": false, "error": err.Error()},
+		})
+		return
+	}
+	conn.WriteJSON(map[string]interface{}{
+		"action": "webcamControlResult",
+		"data":   map[string]interface{}{"ok": true, "action": action},
+	})
+}
+
 var allowOriginFunc = func(r *http.Request) bool {
 	return true
 }
@@ -586,6 +724,7 @@ func (ss *SocketService) InitServiceConfig() {
 func (s *SocketService) Start(port string) error {
 	godotenv.Load()
 	log.Println("Starting Socket Service on Port:", port)
+	s.initWebcamBridge()
 	isIO := false
 	if isIO {
 		s.InitServerIO()
@@ -610,5 +749,8 @@ func NewSocketService(serviceObj micro.Service, serviceName string) service.Serv
 
 func (s *SocketService) Stop() error {
 	log.Println("Stopping Socket Service")
+	if s.webcamBridge != nil {
+		s.webcamBridge.Close()
+	}
 	return nil
 }
