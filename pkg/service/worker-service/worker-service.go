@@ -10,13 +10,11 @@ import (
 	"sync"
 	"time"
 
-	"project-phoenix/v2/internal/broker"
 	"project-phoenix/v2/internal/notifier"
 	internal "project-phoenix/v2/internal/service-configs"
 	"project-phoenix/v2/pkg/service"
 
 	"project-phoenix/v2/pkg/service/worker-service/handlers"
-	"project-phoenix/v2/pkg/service/worker-service/webcam"
 
 	"github.com/go-micro/plugins/v4/broker/rabbitmq"
 	"github.com/gorilla/mux"
@@ -35,7 +33,6 @@ type WorkerService struct {
 	screenshotHandler  *handlers.ScreenshotHandler
 	cricketHandler     *handlers.CricketHandler
 	verifierHandler    *handlers.VerifierHandler
-	webcamBridge       *webcam.Bridge
 	startTime          time.Time
 }
 
@@ -182,37 +179,6 @@ func (qc *WorkerService) registerRoutes() {
 
 	// Metrics endpoint (optional)
 	qc.router.HandleFunc("/metrics", qc.handleMetrics).Methods("GET")
-
-	// Personal webcam live-feed bridge (broadcast-activity/capturer publishes
-	// to it). Token-gated; see WEBCAM_TOKEN. No-ops if the bridge failed to
-	// connect at startup.
-	if qc.webcamBridge != nil {
-		webcamToken := os.Getenv("WEBCAM_TOKEN")
-		qc.router.HandleFunc("/webcam/stream", webcam.RequireToken(webcamToken, qc.webcamBridge.HandleStream)).Methods("GET")
-		qc.router.HandleFunc("/webcam/status", webcam.RequireToken(webcamToken, qc.webcamBridge.HandleStatus)).Methods("GET")
-		qc.router.HandleFunc("/webcam/control", webcam.RequireToken(webcamToken, qc.webcamBridge.HandleControl)).Methods("POST")
-	}
-}
-
-// initWebcamBridge connects the personal webcam frames/control bridge. It
-// logs and continues without it on failure -- this is a side project
-// riding on the same broker, not a reason to fail worker-service startup.
-func (qc *WorkerService) initWebcamBridge() {
-	framesQueue := os.Getenv("WEBCAM_FRAMES_QUEUE")
-	if framesQueue == "" {
-		framesQueue = "webcam.frames"
-	}
-	controlQueue := os.Getenv("WEBCAM_CONTROL_QUEUE")
-	if controlQueue == "" {
-		controlQueue = "webcam.control"
-	}
-	b, err := webcam.Connect(broker.ReturnRabbitMQConnString(), framesQueue, controlQueue)
-	if err != nil {
-		log.Println("webcam bridge: not starting (connect failed):", err)
-		return
-	}
-	qc.webcamBridge = b
-	log.Println("webcam bridge: connected, frames=", framesQueue, "control=", controlQueue)
 }
 
 func (qc *WorkerService) handleHealthCheck(w http.ResponseWriter, r *http.Request) {
@@ -253,7 +219,6 @@ func (qc *WorkerService) Start(port string) error {
 	log.Println("Starting Worker Consumer Service on Port:", port)
 
 	qc.SubscribeTopics()
-	qc.initWebcamBridge()
 
 	// Register HTTP routes for health checks
 	qc.router = mux.NewRouter()
@@ -281,9 +246,6 @@ func (qc *WorkerService) Start(port string) error {
 
 func (qc *WorkerService) Stop() error {
 	log.Println("Stopping Worker Service")
-	if qc.webcamBridge != nil {
-		qc.webcamBridge.Close()
-	}
 	if qc.server != nil {
 		return qc.server.Close()
 	}
