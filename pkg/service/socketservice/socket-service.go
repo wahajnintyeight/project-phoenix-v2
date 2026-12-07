@@ -635,6 +635,11 @@ func (ss *SocketService) SubscribeTopics() {
 func (ss *SocketService) JoinRoom(roomID string, conn *websocket.Conn) {
 	log.Printf("Attempting to join room %s for connection %v", roomID, conn.RemoteAddr())
 
+	// Remove any stale membership FIRST. RemoveClient deletes the room from
+	// the map when it becomes empty, so doing it after fetching/creating the
+	// room would leave us holding an orphaned Room that broadcasts can't find.
+	ss.RemoveClient(roomID, conn)
+
 	room, exists := rooms[roomID]
 	if !exists {
 		room = &Room{clients: make(map[*websocket.Conn]bool)}
@@ -642,7 +647,6 @@ func (ss *SocketService) JoinRoom(roomID string, conn *websocket.Conn) {
 		log.Printf("Created new room %s", roomID)
 	}
 
-	ss.RemoveClient(roomID, conn)
 	// Use defer to ensure the mutex is always unlocked
 	room.mu.Lock()
 	defer room.mu.Unlock()
