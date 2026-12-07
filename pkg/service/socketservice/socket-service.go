@@ -174,14 +174,18 @@ func (ss *SocketService) HandleConnections(w http.ResponseWriter, r *http.Reques
 
 	defer func() {
 		// Clean up connection
+		// NOTE: RemoveClient takes room.mu itself, so we must not hold it here
+		// (sync.Mutex is not reentrant -- doing so deadlocks every later join).
 		for roomID, room := range rooms {
 			room.mu.Lock()
-			if _, exists := room.clients[conn]; exists {
+			_, exists := room.clients[conn]
+			room.mu.Unlock()
+			if exists {
 				ss.RemoveClient(roomID, conn)
 				log.Printf("Cleaned up client from room %s on connection close", roomID)
 			}
-			room.mu.Unlock()
 		}
+		writeLocks.Delete(conn)
 		conn.Close()
 	}()
 
@@ -455,13 +459,43 @@ func (ss *SocketService) broadcastWebcamFrame(frame []byte) {
 	if !exists {
 		return
 	}
+	// Snapshot under the lock, write outside it: a slow or dead client must
+	// never hold room.mu (it would block joins/leaves for everyone).
 	room.mu.Lock()
-	defer room.mu.Unlock()
-	for client := range room.clients {
-		if err := client.WriteMessage(websocket.BinaryMessage, frame); err != nil {
-			log.Println("webcam: frame write error:", err)
+	clients := make([]*websocket.Conn, 0, len(room.clients))
+	for c := range room.clients {
+		clients = append(clients, c)
+	}
+	room.mu.Unlock()
+
+	for _, client := range clients {
+		lock := connWriteLock(client)
+		lock.Lock()
+		client.SetWriteDeadline(time.Now().Add(2 * time.Second))
+		err := client.WriteMessage(websocket.BinaryMessage, frame)
+		client.SetWriteDeadline(time.Time{})
+		lock.Unlock()
+		if err != nil {
+			log.Println("webcam: frame write error, dropping client:", err)
+			ss.RemoveClient(webcamRoomID, client)
 		}
 	}
+}
+
+// writeLocks serialises writes per connection: gorilla/websocket panics on
+// concurrent writers, and the frame pump now writes alongside the handlers.
+var writeLocks sync.Map // *websocket.Conn -> *sync.Mutex
+
+func connWriteLock(c *websocket.Conn) *sync.Mutex {
+	l, _ := writeLocks.LoadOrStore(c, &sync.Mutex{})
+	return l.(*sync.Mutex)
+}
+
+func (ss *SocketService) writeWebcamJSON(conn *websocket.Conn, v interface{}) {
+	l := connWriteLock(conn)
+	l.Lock()
+	defer l.Unlock()
+	conn.WriteJSON(v)
 }
 
 func (ss *SocketService) isInWebcamRoom(conn *websocket.Conn) bool {
@@ -489,7 +523,7 @@ func (ss *SocketService) handleJoinWebcamRoom(conn *websocket.Conn, msg map[stri
 
 	expected := os.Getenv("WEBCAM_TOKEN")
 	if expected == "" || token != expected {
-		conn.WriteJSON(map[string]interface{}{
+		ss.writeWebcamJSON(conn, map[string]interface{}{
 			"action": "webcamJoinResult",
 			"data":   map[string]interface{}{"ok": false, "error": "invalid token"},
 		})
@@ -497,7 +531,7 @@ func (ss *SocketService) handleJoinWebcamRoom(conn *websocket.Conn, msg map[stri
 	}
 
 	ss.JoinRoom(webcamRoomID, conn)
-	conn.WriteJSON(map[string]interface{}{
+	ss.writeWebcamJSON(conn, map[string]interface{}{
 		"action": "webcamJoinResult",
 		"data":   map[string]interface{}{"ok": true},
 	})
@@ -507,7 +541,7 @@ func (ss *SocketService) handleJoinWebcamRoom(conn *websocket.Conn, msg map[stri
 // Only clients that already joined the (token-gated) webcam room may send this.
 func (ss *SocketService) handleWebcamControl(conn *websocket.Conn, msg map[string]interface{}) {
 	if !ss.isInWebcamRoom(conn) {
-		conn.WriteJSON(map[string]interface{}{
+		ss.writeWebcamJSON(conn, map[string]interface{}{
 			"action": "webcamControlResult",
 			"data":   map[string]interface{}{"ok": false, "error": "join webcam room first"},
 		})
@@ -523,27 +557,27 @@ func (ss *SocketService) handleWebcamControl(conn *websocket.Conn, msg map[strin
 	action, _ := data["action"].(string)
 
 	if action != "pause" && action != "resume" {
-		conn.WriteJSON(map[string]interface{}{
+		ss.writeWebcamJSON(conn, map[string]interface{}{
 			"action": "webcamControlResult",
 			"data":   map[string]interface{}{"ok": false, "error": `action must be "pause" or "resume"`},
 		})
 		return
 	}
 	if ss.webcamBridge == nil {
-		conn.WriteJSON(map[string]interface{}{
+		ss.writeWebcamJSON(conn, map[string]interface{}{
 			"action": "webcamControlResult",
 			"data":   map[string]interface{}{"ok": false, "error": "webcam bridge not connected"},
 		})
 		return
 	}
 	if err := ss.webcamBridge.PublishControl(action); err != nil {
-		conn.WriteJSON(map[string]interface{}{
+		ss.writeWebcamJSON(conn, map[string]interface{}{
 			"action": "webcamControlResult",
 			"data":   map[string]interface{}{"ok": false, "error": err.Error()},
 		})
 		return
 	}
-	conn.WriteJSON(map[string]interface{}{
+	ss.writeWebcamJSON(conn, map[string]interface{}{
 		"action": "webcamControlResult",
 		"data":   map[string]interface{}{"ok": true, "action": action},
 	})
