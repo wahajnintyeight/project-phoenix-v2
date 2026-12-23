@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -32,6 +33,12 @@ func buildYtDlpCmd(args ...string) (*exec.Cmd, error) {
 		}
 	}
 
+	return buildYtDlpCmdWithoutCookies(args...)
+}
+
+// buildYtDlpCmdWithoutCookies is buildYtDlpCmd for anonymous requests. Some
+// YouTube player clients are skipped by yt-dlp whenever login cookies are set.
+func buildYtDlpCmdWithoutCookies(args ...string) (*exec.Cmd, error) {
 	// Explicitly use Node for JavaScript runtime
 	args = append([]string{"--js-runtime", "node:/usr/bin/node", "--remote-components", "ejs:github"}, args...)
 
@@ -377,92 +384,207 @@ func buildVideoFormatString(format, quality string) string {
 	return formatStr
 }
 
-// StreamYoutubeAudioDirect streams YouTube audio directly without transcoding.
-// Returns native format (usually m4a/AAC) respecting user bitrate preference.
-func StreamYoutubeAudioDirect(videoURL string, bitrate string, progressCallback ProgressCallback) (*exec.Cmd, io.ReadCloser, error) {
+// audioAttempt is one way of asking yt-dlp for a video's audio.
+type audioAttempt struct {
+	name       string
+	useCookies bool
+	clients    string
+	format     string
+	// remux pipes the download through ffmpeg to drop any video track and
+	// guarantee an MP4 container.
+	remux bool
+}
+
+// audioAttempts are tried in order until one produces data.
+var audioAttempts = []audioAttempt{
+	{
+		// visionos still returns plain audio-only URLs, but yt-dlp skips it when
+		// login cookies are supplied, so this attempt must stay anonymous.
+		name:    "anonymous",
+		clients: "visionos,web_safari,mweb",
+		format:  "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]",
+	},
+	{
+		// The direct URLs above occasionally answer 403; the same client's HLS
+		// audio is served separately.
+		name:    "anonymous-hls",
+		clients: "visionos",
+		format:  "bestaudio[protocol^=m3u8][acodec!=?opus]",
+		remux:   true,
+	},
+	{
+		// For videos (or server IPs) where YouTube insists on a login. These
+		// clients may only offer combined video+audio, hence the last selectors.
+		name:       "cookies",
+		useCookies: true,
+		clients:    "default,web_safari,mweb",
+		format:     "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio[acodec!=?opus]/worst[acodec^=mp4a][height>=360]/best[acodec^=mp4a]",
+		remux:      true,
+	},
+}
+
+// StreamYoutubeAudioDirect writes a video's audio to w as M4A without
+// re-encoding, and returns the number of bytes written. It only falls back to
+// another attempt while nothing has been written. Cancelling ctx stops it.
+func StreamYoutubeAudioDirect(ctx context.Context, videoURL string, w io.Writer, progressCallback ProgressCallback) (int64, error) {
 	if videoURL == "" {
-		return nil, nil, fmt.Errorf("videoURL is required")
+		return 0, fmt.Errorf("videoURL is required")
 	}
 
-	// Stream a native audio-only format. Post-processing cannot be relied on when
-	// writing to stdout, and it can produce zero-byte responses on extractor errors.
-	formatSelector := "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio"
+	var errs []error
+	for _, attempt := range audioAttempts {
+		written, err := streamAudioAttempt(ctx, attempt, videoURL, w, progressCallback)
+		if err == nil && written == 0 {
+			err = errors.New("no audio data received")
+		}
+		if err == nil {
+			return written, nil
+		}
+		if ctx.Err() != nil {
+			return written, ctx.Err()
+		}
+		err = fmt.Errorf("%s attempt: %w", attempt.name, err)
+		if written > 0 {
+			return written, err
+		}
+		logger.Printf("YT-DLP audio %v", err)
+		errs = append(errs, err)
+	}
+	return 0, errors.Join(errs...)
+}
 
-	ytdlpArgs := []string{
-		"--format", formatSelector,
+func streamAudioAttempt(ctx context.Context, attempt audioAttempt, videoURL string, w io.Writer, progressCallback ProgressCallback) (int64, error) {
+	// Cancelled on every return so no child process outlives the attempt.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	args := []string{
+		"--format", attempt.format,
 		"--no-playlist",
+		"--newline",
 		"--no-mtime",
-		"--extractor-args", "youtube:player_client=web_safari,mweb",
+		"--extractor-args", "youtube:player_client=" + attempt.clients,
 		"--force-ipv4",
 		"--socket-timeout", "30",
 		"--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
 		"-o", "-",
 		videoURL,
 	}
-
-	logger.Printf("YT-DLP POT URL: %s", os.Getenv("YT_DLP_POT_URL"))
 	if potURL := os.Getenv("YT_DLP_POT_URL"); potURL != "" {
-		ytdlpArgs = append([]string{
+		args = append([]string{
 			"--extractor-args", "youtubepot-bgutilhttp:base_url=" + potURL,
-		}, ytdlpArgs...)
+		}, args...)
 	}
 
-	ytdlpCmd, err := buildYtDlpCmd(ytdlpArgs...)
+	build := buildYtDlpCmdWithoutCookies
+	if attempt.useCookies {
+		build = buildYtDlpCmd
+	}
+	ytdlp, err := build(args...)
 	if err != nil {
-		return nil, nil, err
+		return 0, err
 	}
+	logger.Printf("YT-DLP CMD (audio, %s): %s %s", attempt.name, ytdlp.Path, strings.Join(ytdlp.Args[1:], " "))
 
-	// Log the exact yt-dlp command for debugging
-	logger.Printf("YT-DLP CMD (audio): %s %s", ytdlpCmd.Path, strings.Join(ytdlpCmd.Args[1:], " "))
-
-	// Get stdout for direct streaming
-	stdout, err := ytdlpCmd.StdoutPipe()
+	media, err := ytdlp.StdoutPipe()
 	if err != nil {
-		return nil, nil, fmt.Errorf("stdout pipe: %w", err)
+		return 0, fmt.Errorf("stdout pipe: %w", err)
 	}
-
-	// Capture stderr for errors/progress
-	stderr, err := ytdlpCmd.StderrPipe()
+	stderr, err := ytdlp.StderrPipe()
 	if err != nil {
-		return nil, nil, fmt.Errorf("stderr pipe: %w", err)
+		return 0, fmt.Errorf("stderr pipe: %w", err)
 	}
-
-	// Start yt-dlp
-	logger.Printf("Starting direct audio stream for URL: %s (format: %s)", videoURL, formatSelector)
-	if err := ytdlpCmd.Start(); err != nil {
-		return nil, nil, fmt.Errorf("start: %w", err)
+	if err := ytdlp.Start(); err != nil {
+		return 0, fmt.Errorf("start yt-dlp: %w", err)
 	}
+	stopYtdlp := context.AfterFunc(ctx, func() { ytdlp.Process.Kill() })
+	defer stopYtdlp()
 
 	if progressCallback != nil {
 		progressCallback(10)
 	}
 
-	// Monitor stderr for errors and progress
-	go func() {
-		scanner := bufio.NewScanner(stderr)
-		for scanner.Scan() {
-			line := scanner.Text()
+	lastError := make(chan string, 1)
+	go func() { lastError <- monitorYtDlpAudio(stderr, progressCallback) }()
 
-			// Log errors prominently
-			if strings.Contains(line, "ERROR") || strings.Contains(line, "not available") || strings.Contains(line, "Requested format") {
-				logger.Printf("YT-DLP ERROR: %s", line)
-			} else {
-				logger.Printf("YT-DLP: %s", line)
-			}
-
-			// Parse progress
-			if matches := progressRegex.FindStringSubmatch(line); len(matches) > 1 {
-				if percent, err := strconv.ParseFloat(matches[1], 64); err == nil {
-					if progressCallback != nil {
-						progressCallback(percent)
-					}
-				}
-			}
+	var ffmpeg *exec.Cmd
+	var ffmpegStderr bytes.Buffer
+	source := media
+	if attempt.remux {
+		ffmpeg = exec.CommandContext(ctx, "ffmpeg",
+			"-hide_banner", "-loglevel", "error",
+			"-i", "pipe:0",
+			"-map", "0:a:0", "-vn", "-c:a", "copy",
+			// HLS audio is ADTS-framed, which MP4 rejects. AAC only, so the
+			// remux formats must exclude other codecs.
+			"-bsf:a", "aac_adtstoasc",
+			"-movflags", "frag_keyframe+empty_moov+default_base_moof",
+			"-frag_duration", "1000000",
+			"-f", "mp4", "pipe:1",
+		)
+		ffmpeg.Stdin = media
+		ffmpeg.Stderr = &ffmpegStderr
+		if source, err = ffmpeg.StdoutPipe(); err == nil {
+			err = ffmpeg.Start()
 		}
-	}()
+		// ffmpeg holds its own handle; keeping ours open would leave yt-dlp
+		// blocked on a full pipe if ffmpeg exits early.
+		media.Close()
+		if err != nil {
+			cancel()
+			<-lastError
+			ytdlp.Wait()
+			return 0, fmt.Errorf("start ffmpeg: %w", err)
+		}
+	}
 
-	logger.Printf("Direct audio stream started for %s", videoURL)
-	return ytdlpCmd, stdout, nil
+	written, copyErr := io.Copy(w, source)
+	if copyErr != nil {
+		cancel()
+	}
+
+	var ffmpegErr error
+	if ffmpeg != nil {
+		ffmpegErr = ffmpeg.Wait()
+	}
+	reason := <-lastError
+	ytdlpErr := ytdlp.Wait()
+
+	switch {
+	case copyErr != nil:
+		return written, copyErr
+	case ffmpegErr != nil && (ytdlpErr == nil || strings.Contains(reason, "Broken pipe")):
+		// ffmpeg is the culprit; yt-dlp only failed because its reader went away.
+		return written, fmt.Errorf("ffmpeg: %w: %s", ffmpegErr, strings.TrimSpace(ffmpegStderr.String()))
+	case ytdlpErr != nil && reason != "":
+		return written, fmt.Errorf("yt-dlp: %w: %s", ytdlpErr, reason)
+	case ytdlpErr != nil:
+		return written, fmt.Errorf("yt-dlp: %w", ytdlpErr)
+	case ffmpegErr != nil:
+		return written, fmt.Errorf("ffmpeg: %w: %s", ffmpegErr, strings.TrimSpace(ffmpegStderr.String()))
+	}
+	return written, nil
+}
+
+// monitorYtDlpAudio logs yt-dlp's stderr and reports progress until the stream
+// ends, returning the last error line.
+func monitorYtDlpAudio(stderr io.Reader, progressCallback ProgressCallback) string {
+	var lastError string
+	scanner := bufio.NewScanner(stderr)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if matches := progressRegex.FindStringSubmatch(line); len(matches) > 1 {
+			if percent, err := strconv.ParseFloat(matches[1], 64); err == nil && progressCallback != nil {
+				progressCallback(percent)
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "ERROR") {
+			lastError = line
+		}
+		logger.Printf("YT-DLP: %s", line)
+	}
+	return lastError
 }
 
 // StreamYoutubeVideoToStdout streams video directly to stdout without saving to disk

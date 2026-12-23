@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"net/http"
@@ -639,7 +638,6 @@ func (sse *SSEService) handleDirectStream(w http.ResponseWriter, r *http.Request
 	format := r.URL.Query().Get("format")
 	quality := r.URL.Query().Get("quality")
 	videoTitle := r.URL.Query().Get("videoTitle")
-	bitRate := r.URL.Query().Get("bitRate")
 	youtubeURL := r.URL.Query().Get("youtubeURL")
 
 	log.Printf("Direct stream request: downloadId=%s, videoId=%s, format=%s, quality=%s",
@@ -689,35 +687,6 @@ func (sse *SSEService) handleDirectStream(w http.ResponseWriter, r *http.Request
 
 	// Handle audio streaming via direct yt-dlp (no transcoding) - check BEFORE starting any command
 	if format == "mp3" || format == "audio" {
-		bitrate := bitRate
-		if bitrate == "" {
-			bitrate = "192k"
-		}
-
-		cmd, stdout, err := google.StreamYoutubeAudioDirect(videoURL, bitrate, progressCallback)
-		if err != nil {
-			log.Printf("Failed to start audio stream for %s: %v", downloadId, err)
-			http.Error(w, fmt.Sprintf("Failed to start audio stream: %v", err), http.StatusInternalServerError)
-
-			sse.sseHandler.BroadcastToRoute(routeKey, map[string]interface{}{
-				"downloadId": downloadId,
-				"status":     "error",
-				"message":    fmt.Sprintf("Failed to start audio stream: %v", err),
-				"type":       "download_error",
-			})
-			return
-		}
-		defer stdout.Close()
-
-		// Kill process when client disconnects
-		go func() {
-			<-r.Context().Done()
-			if cmd.Process != nil {
-				log.Printf("Client disconnected for %s, killing yt-dlp process (PID: %d)", downloadId, cmd.Process.Pid)
-				cmd.Process.Kill()
-			}
-		}()
-
 		// Serve as m4a (native YouTube audio format - usually AAC)
 		filename := fmt.Sprintf("%s.m4a", sanitizedTitle)
 		w.Header().Set("Content-Type", "audio/mp4")
@@ -729,34 +698,25 @@ func (sse *SSEService) handleDirectStream(w http.ResponseWriter, r *http.Request
 
 		log.Printf("Starting direct audio stream for %s", filename)
 
-		bytesWritten, err := io.Copy(w, stdout)
-		waitErr := cmd.Wait()
-
-		// Handle errors - broken pipe is normal when client disconnects
+		bytesWritten, err := google.StreamYoutubeAudioDirect(r.Context(), videoURL, w, progressCallback)
 		if err != nil {
-			if isBrokenPipeError(err) {
+			// A client going away is normal behavior, not a failure to report
+			if r.Context().Err() != nil || isBrokenPipeError(err) {
 				log.Printf("Client disconnected during audio stream for %s (bytes written: %d)", downloadId, bytesWritten)
-				// Don't broadcast error for client disconnects - it's normal behavior
 				return
 			}
-			// Real error - log and report
-			log.Printf("Audio stream error for %s: %v (bytes=%d)", downloadId, err, bytesWritten)
+			log.Printf("Audio stream failed for %s: %v (bytes=%d)", downloadId, err, bytesWritten)
 			sse.sseHandler.BroadcastToRoute(routeKey, map[string]interface{}{
 				"downloadId": downloadId,
 				"status":     "error",
 				"message":    fmt.Sprintf("Stream failed: %v", err),
 				"type":       "download_error",
 			})
-			return
-		}
-		if waitErr != nil {
-			log.Printf("Audio stream failed for %s: yt-dlp exited with error: %v (bytes=%d)", downloadId, waitErr, bytesWritten)
-			sse.sseHandler.BroadcastToRoute(routeKey, map[string]interface{}{
-				"downloadId": downloadId,
-				"status":     "error",
-				"message":    fmt.Sprintf("yt-dlp failed: %v", waitErr),
-				"type":       "download_error",
-			})
+			if bytesWritten == 0 {
+				// Nothing sent yet, so report a real error instead of an empty file
+				w.Header().Del("Content-Disposition")
+				http.Error(w, "Failed to stream audio", http.StatusBadGateway)
+			}
 			return
 		}
 
