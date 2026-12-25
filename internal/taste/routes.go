@@ -1,14 +1,18 @@
 package taste
 
 import (
-	"database/sql"
-	"encoding/json"
+	"context"
+	"crypto/rand"
+	"fmt"
 	"net/http"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
+
+	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 var uuid = regexp.MustCompile("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -22,265 +26,220 @@ type page struct {
 	People []person
 	Next   string
 }
+type member struct {
+	ID      string `bson:"_id"`
+	UID     string
+	Data    profile
+	Country string
+}
+type edge struct{ Actor, Peer, Kind string }
+type filter = bson.M
 
-func (a *api) route(tx *sql.Tx, u identity, r *http.Request) (any, string, error) {
+func (a *api) c(name string) *mongo.Collection { return a.db.Collection("social_" + name) }
+func (a *api) prepare(ctx context.Context) error {
+	a.indexMu.Lock()
+	defer a.indexMu.Unlock()
+	if a.prepared {
+		return nil
+	}
+
+	for name, models := range map[string][]mongo.IndexModel{
+		"profiles":  {{Keys: bson.D{{Key: "uid", Value: 1}}, Options: options.Index().SetUnique(true)}, {Keys: bson.D{{Key: "data.handle", Value: 1}}, Options: options.Index().SetUnique(true)}, {Keys: bson.D{{Key: "data.visible", Value: 1}, {Key: "country", Value: 1}}}},
+		"actions":   {{Keys: bson.D{{Key: "actor", Value: 1}, {Key: "peer", Value: 1}}, Options: options.Index().SetUnique(true)}, {Keys: bson.D{{Key: "peer", Value: 1}}}},
+		"events":    {{Keys: bson.D{{Key: "sender", Value: 1}, {Key: "nonce", Value: 1}}, Options: options.Index().SetUnique(true)}, {Keys: bson.D{{Key: "sender", Value: 1}, {Key: "seq", Value: -1}}}, {Keys: bson.D{{Key: "peer", Value: 1}, {Key: "seq", Value: -1}}}, {Keys: bson.D{{Key: "room", Value: 1}}}},
+		"devices":   {{Keys: bson.D{{Key: "owner", Value: 1}}}},
+		"reports":   {{Keys: bson.D{{Key: "reporter", Value: 1}, {Key: "subject", Value: 1}}, Options: options.Index().SetUnique(true)}},
+		"push_jobs": {{Keys: bson.D{{Key: "due", Value: 1}}}},
+	} {
+		if _, e := a.c(name).Indexes().CreateMany(ctx, models); e != nil {
+			return e
+		}
+	}
+	if _, e := a.c("counters").UpdateOne(ctx, filter{"_id": "seq"}, filter{"$setOnInsert": filter{"value": int64(0)}}, options.Update().SetUpsert(true)); e != nil {
+		return e
+	}
+	a.prepared = true
+	return nil
+}
+func (a *api) route(ctx context.Context, u identity, r *http.Request) (any, string, error) {
 	path := r.Method + " " + r.URL.Path
+	var m member
+	err := a.c("profiles").FindOne(ctx, filter{"uid": u.uid}).Decode(&m)
+	if err != nil && err != mongo.ErrNoDocuments {
+		return nil, "", err
+	}
 	if path == "PUT /me" {
 		var p profile
-		if !read(r, &p) {
+		if !read(r, &p) || !p.valid(time.Now().UTC()) {
 			return nil, "", invalid
 		}
-		out, e := save(tx, u.uid, p)
-		return out, "", e
+		if err == mongo.ErrNoDocuments {
+			b := make([]byte, 16)
+			if _, err = rand.Read(b); err != nil {
+				return nil, "", err
+			}
+			b[6] = b[6]&15 | 64
+			b[8] = b[8]&63 | 128
+			m.ID = fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:])
+			m.UID = u.uid
+		} else if p.DOB != m.Data.DOB {
+			return nil, "", invalid
+		}
+		p.ID = m.ID
+		p.Score = 0
+		p.Shared = nil
+		if p.Tags == nil {
+			p.Tags = map[string][]string{}
+		}
+		m.Data = p
+		m.Country = strings.ToLower(p.Country)
+		_, err = a.c("profiles").ReplaceOne(ctx, filter{"_id": m.ID}, m, options.Replace().SetUpsert(true))
+		return p, "", err
 	}
-	var me profile
-	var b []byte
-	var id string
-	var dob time.Time
-	e := tx.QueryRow("SELECT id,data,dob FROM social.profiles WHERE uid=$1", u.uid).Scan(&id, &b, &dob)
-	if e == sql.ErrNoRows && path == "GET /me" {
+	if err == mongo.ErrNoDocuments && path == "GET /me" {
 		return nil, "", nil
 	}
-	if e != nil {
-		return nil, "", e
+	if err != nil {
+		return nil, "", err
 	}
-	if e = json.Unmarshal(b, &me); e != nil {
-		return nil, "", e
-	}
-	me.ID = id
-	me.DOB = dob.Format("2006-01-02")
 	q := r.URL.Query()
 	switch path {
-	case "PUT /device", "DELETE /device":
-		var device struct{ Token string }
-		if !read(r, &device) || !pushToken.MatchString(device.Token) {
-			return nil, "", invalid
-		}
-		if r.Method == "PUT" {
-			_, e = tx.Exec("INSERT INTO social.devices(token,owner) VALUES($1,$2) ON CONFLICT(token) DO UPDATE SET owner=excluded.owner", device.Token, id)
-		} else {
-			_, e = tx.Exec("DELETE FROM social.devices WHERE token=$1 AND owner=$2", device.Token, id)
-		}
-		return true, "", e
 	case "GET /me":
-		return me, "", nil
+		return m.Data, "", nil
 	case "DELETE /me":
 		if !u.recent {
 			return nil, "", denied
 		}
-		_, e = tx.Exec("DELETE FROM social.profiles WHERE id=$1", id)
-		return true, "", e
+		return true, "", a.erase(ctx, m.ID)
+	case "PUT /device", "DELETE /device":
+		var d struct{ Token string }
+		if !read(r, &d) || !pushToken.MatchString(d.Token) {
+			return nil, "", invalid
+		}
+		if r.Method == "PUT" {
+			_, err = a.c("devices").UpdateOne(ctx, filter{"_id": d.Token}, filter{"$set": filter{"owner": m.ID}}, options.Update().SetUpsert(true))
+		} else {
+			_, err = a.c("devices").DeleteOne(ctx, filter{"_id": d.Token, "owner": m.ID})
+		}
+		return true, "", err
 	case "GET /people", "GET /connections":
-		out, e := a.list(tx, me, r)
+		out, e := a.list(ctx, m.Data, r)
 		return out, "", e
 	case "GET /events", "GET /export":
-		out, e := history(tx, id, q.Get("peer"), q.Get("before"), path == "GET /export")
+		out, e := a.history(ctx, m.ID, q.Get("peer"), q.Get("before"), path == "GET /export")
 		return out, "", e
 	case "POST /action":
 		var x action
-		if !read(r, &x) || !uuid.MatchString(x.Peer) || x.Peer == id || len(x.Body) > 2000 {
+		if !read(r, &x) || !uuid.MatchString(x.Peer) || x.Peer == m.ID || len(x.Body) > 2000 {
 			return nil, "", invalid
 		}
-		return act(tx, id, x)
+		return a.act(ctx, m.ID, x)
 	}
 	return nil, "", invalid
 }
-func (a *api) list(tx *sql.Tx, me profile, r *http.Request) (page, error) {
-	q := r.URL.Query()
-	cursor := q.Get("after")
+func either(id, k1, k2 string) filter { return filter{"$or": []filter{{k1: id}, {k2: id}}} }
+func (a *api) erase(ctx context.Context, id string) error {
+	for name, f := range map[string]filter{"profiles": {"_id": id}, "actions": either(id, "actor", "peer"), "devices": {"owner": id}, "push_jobs": either(id, "owner", "sender"), "events": either(id, "sender", "peer"), "reports": either(id, "reporter", "subject")} {
+		if _, err := a.c(name).DeleteMany(ctx, f); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type relation struct{ out, in string }
+
+func (r relation) friends() bool { return r.out == "connect" && r.in == "connect" }
+func (r relation) blocked() bool { return r.out == "block" || r.in == "block" }
+func (a *api) relations(ctx context.Context, id, peer string) (map[string]relation, error) {
+	f := either(id, "actor", "peer")
+	if peer != "" {
+		f = filter{"$or": []filter{{"actor": id, "peer": peer}, {"actor": peer, "peer": id}}}
+	}
+	rows, err := a.c("actions").Find(ctx, f)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close(ctx)
+	result := map[string]relation{}
+	for rows.Next(ctx) {
+		var e edge
+		if err = rows.Decode(&e); err != nil {
+			return nil, err
+		}
+		other := e.Peer
+		if e.Actor != id {
+			other = e.Actor
+		}
+		r := result[other]
+		if e.Actor == id {
+			r.out = e.Kind
+		} else {
+			r.in = e.Kind
+		}
+		result[other] = r
+	}
+	return result, rows.Err()
+}
+func (a *api) list(ctx context.Context, me profile, r *http.Request) (page, error) {
 	out := page{People: []person{}}
-	if cursor != "" && !uuid.MatchString(cursor) {
+	q := r.URL.Query()
+	after := q.Get("after")
+	if after != "" && !uuid.MatchString(after) {
 		return out, invalid
 	}
 	me = public(me)
-	contacts := r.URL.Path == "/connections"
-	rows, e := tx.Query(`SELECT p.id,p.data,coalesce(x.kind,''),coalesce(y.kind,'') FROM social.profiles p
- LEFT JOIN social.actions x ON x.actor=$1 AND x.peer=p.id
- LEFT JOIN social.actions y ON y.peer=$1 AND y.actor=p.id
- WHERE p.id<>$1 AND p.id>coalesce(nullif($2,'')::uuid,'00000000-0000-0000-0000-000000000000')
- AND coalesce(x.kind,'')<>'block' AND coalesce(y.kind,'')<>'block'
- AND (($3 AND (x.kind='connect' OR y.kind='connect') AND (p.visible OR (x.kind='connect' AND y.kind='connect')))
- OR (NOT $3 AND p.visible AND x.kind IS NULL AND ($4='' OR lower(p.data->>'Country')=lower($4))))
- ORDER BY p.id LIMIT 31`, me.ID, cursor, contacts, q.Get("country"))
-	if e != nil {
-		return out, e
+	rels, err := a.relations(ctx, me.ID, "")
+	if err != nil {
+		return out, err
 	}
-	defer rows.Close()
-	for rows.Next() {
+	exclude := []string{me.ID}
+	contacts := []string{}
+	friends := []string{}
+	for id, v := range rels {
+		if v.blocked() || v.out != "" {
+			exclude = append(exclude, id)
+		}
+		if !v.blocked() && (v.out == "connect" || v.in == "connect") {
+			contacts = append(contacts, id)
+		}
+		if v.friends() {
+			friends = append(friends, id)
+		}
+	}
+	f := filter{"_id": filter{"$gt": after, "$nin": exclude}, "data.visible": true}
+	if r.URL.Path == "/connections" {
+		f = filter{"_id": filter{"$gt": after, "$in": contacts}, "$or": []filter{{"data.visible": true}, {"_id": filter{"$in": friends}}}}
+	} else if country := q.Get("country"); country != "" {
+		f["country"] = strings.ToLower(country)
+	}
+	rows, err := a.c("profiles").Find(ctx, f, options.Find().SetSort(bson.D{{Key: "_id", Value: 1}}).SetLimit(31))
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close(ctx)
+	for rows.Next(ctx) {
 		if len(out.People) == 30 {
 			out.Next = out.People[29].ID
 			break
 		}
-		var id, x, y string
-		var b []byte
-		var p profile
-		if e = rows.Scan(&id, &b, &x, &y); e != nil {
-			return out, e
+		var m member
+		if err = rows.Decode(&m); err != nil {
+			return out, err
 		}
-		if e = json.Unmarshal(b, &p); e != nil {
-			return out, e
-		}
-		p = public(p)
-		p.ID = id
+		p := public(m.Data)
 		p.Score, p.Shared = match(me, p, a.weights)
 		rel := "new"
-		if x == "connect" && y == "connect" {
+		v := rels[p.ID]
+		if v.friends() {
 			rel = "friends"
-		} else if x == "connect" {
+		} else if v.out == "connect" {
 			rel = "sent"
-		} else if y == "connect" {
+		} else if v.in == "connect" {
 			rel = "incoming"
 		}
 		out.People = append(out.People, person{p, rel})
 	}
 	sort.SliceStable(out.People, func(i, j int) bool { return out.People[i].Score > out.People[j].Score })
-	return out, rows.Err()
-}
-func act(tx *sql.Tx, id string, x action) (any, string, error) {
-	var uid, left, right string
-	var visible bool
-	if _, e := tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", pairID(id, x.Peer)); e != nil {
-		return nil, "", e
-	}
-	e := tx.QueryRow(`SELECT p.uid,p.visible,coalesce(a.kind,''),coalesce(b.kind,'') FROM social.profiles p
- LEFT JOIN social.actions a ON a.actor=$1 AND a.peer=p.id
- LEFT JOIN social.actions b ON b.peer=$1 AND b.actor=p.id WHERE p.id=$2`, id, x.Peer).Scan(&uid, &visible, &left, &right)
-	if e != nil {
-		return nil, "", e
-	}
-	x.Body = strings.TrimSpace(x.Body)
-	if x.Kind == "report" {
-		if x.Body == "" {
-			return nil, "", invalid
-		}
-		_, e = tx.Exec("INSERT INTO social.reports(reporter,subject,reason) VALUES($1,$2,$3) ON CONFLICT DO NOTHING", id, x.Peer, x.Body)
-		return true, "", e
-	}
-	if x.Kind == "undo" {
-		_, e = tx.Exec("DELETE FROM social.actions WHERE actor=$1 AND peer=$2 AND kind='pass'", id, x.Peer)
-		return true, "", e
-	}
-	if x.Kind != "block" && (left == "block" || right == "block") {
-		return nil, "", denied
-	}
-	switch x.Kind {
-	case "connect", "pass", "block":
-		if x.Kind != "block" && (!visible || left == "connect" && right == "connect" && x.Kind == "pass") {
-			return nil, "", denied
-		}
-		_, e = tx.Exec("INSERT INTO social.actions(actor,peer,kind) VALUES($1,$2,$3) ON CONFLICT(actor,peer) DO UPDATE SET kind=excluded.kind", id, x.Peer, x.Kind)
-		if e == nil && (x.Kind == "pass" || x.Kind == "block") {
-			_, e = tx.Exec("DELETE FROM social.actions WHERE actor=$2 AND peer=$1 AND kind='connect'", id, x.Peer)
-		}
-		if e == nil && x.Kind == "connect" && left != "connect" {
-			kind := "request"
-			if right == "connect" {
-				kind = "friends"
-			}
-			enqueue(tx, id, x.Peer, kind)
-		}
-		return true, uid, e
-	}
-	if left != "connect" || right != "connect" {
-		return nil, "", denied
-	}
-	if !uuid.MatchString(x.Nonce) {
-		return nil, "", invalid
-	}
-	var old action
-	e = tx.QueryRow("SELECT peer,kind,body,coalesce(room::text,'') FROM social.events WHERE sender=$1 AND nonce=$2", id, x.Nonce).Scan(&old.Peer, &old.Kind, &old.Body, &old.Room)
-	if e == nil {
-		if old.Peer != x.Peer || old.Kind != x.Kind || old.Body != x.Body || old.Room != x.Room {
-			return nil, "", conflict
-		}
-		return true, "", nil
-	}
-	if e != sql.ErrNoRows {
-		return nil, "", e
-	}
-	switch x.Kind {
-	case "message", "read":
-		if x.Room != "" || x.Body == "" {
-			return nil, "", invalid
-		}
-		if x.Kind == "read" {
-			seq, err := strconv.ParseInt(x.Body, 10, 64)
-			if err != nil {
-				return nil, "", invalid
-			}
-			var valid bool
-			if e = tx.QueryRow("SELECT EXISTS(SELECT FROM social.events WHERE seq=$1 AND sender=$2 AND peer=$3 AND kind<>'read')", seq, x.Peer, id).Scan(&valid); e != nil {
-				return nil, "", e
-			}
-			if !valid {
-				return nil, "", invalid
-			}
-		}
-	case "invite":
-		if x.Room != x.Nonce || (x.Body != "Music" && x.Body != "Movies" && x.Body != "Mixed") {
-			return nil, "", invalid
-		}
-	case "join", "recommend", "react", "finish":
-		if !uuid.MatchString(x.Room) {
-			return nil, "", invalid
-		}
-		var host string
-		var joined, ended bool
-		e = tx.QueryRow(`SELECT sender,
- EXISTS(SELECT FROM social.events WHERE room=$1 AND kind='join' AND ((sender=$2 AND peer=$3) OR (peer=$2 AND sender=$3))),
- EXISTS(SELECT FROM social.events WHERE room=$1 AND kind='finish' AND ((sender=$2 AND peer=$3) OR (peer=$2 AND sender=$3)))
- FROM social.events WHERE room=$1 AND kind='invite' AND ((sender=$2 AND peer=$3) OR (peer=$2 AND sender=$3))`, x.Room, id, x.Peer).Scan(&host, &joined, &ended)
-		if e != nil {
-			return nil, "", e
-		}
-		if ended || x.Kind == "join" && (joined || host == id) || x.Kind != "join" && !joined || ((x.Kind == "recommend" || x.Kind == "react") && x.Body == "") {
-			return nil, "", denied
-		}
-	default:
-		return nil, "", invalid
-	}
-	_, e = tx.Exec("INSERT INTO social.events(sender,peer,kind,body,nonce,room) VALUES($1,$2,$3,$4,$5,nullif($6,'')::uuid)", id, x.Peer, x.Kind, x.Body, x.Nonce, x.Room)
-	if e == nil && x.Kind != "read" {
-		enqueue(tx, id, x.Peer, x.Kind)
-	}
-	return true, uid, e
-}
-
-type event struct {
-	Seq                                   int64
-	Sender, Peer, Kind, Body, Room, Nonce string
-	Created                               time.Time
-}
-
-func history(tx *sql.Tx, id, peer, before string, export bool) ([]event, error) {
-	if peer != "" && !uuid.MatchString(peer) {
-		return nil, invalid
-	}
-	var limit int64 = 1<<63 - 1
-	if before != "" {
-		v, e := strconv.ParseInt(before, 10, 64)
-		if e != nil || v < 1 {
-			return nil, invalid
-		}
-		limit = v
-	}
-	rows, e := tx.Query(`SELECT seq,sender,peer,kind,body,coalesce(room::text,''),nonce,created FROM social.events e
- WHERE seq<$3 AND ((sender=$1 AND ($2='' OR peer::text=$2)) OR (peer=$1 AND ($2='' OR sender::text=$2)))
- AND (($4 AND sender=$1) OR (NOT $4 AND
- EXISTS(SELECT FROM social.actions WHERE actor=e.sender AND peer=e.peer AND kind='connect')
- AND EXISTS(SELECT FROM social.actions WHERE actor=e.peer AND peer=e.sender AND kind='connect')))
- ORDER BY seq DESC LIMIT 100`, id, peer, limit, export)
-	if e != nil {
-		return nil, e
-	}
-	defer rows.Close()
-	out := []event{}
-	for rows.Next() {
-		var v event
-		if e = rows.Scan(&v.Seq, &v.Sender, &v.Peer, &v.Kind, &v.Body, &v.Room, &v.Nonce, &v.Created); e != nil {
-			return nil, e
-		}
-		out = append(out, v)
-	}
 	return out, rows.Err()
 }

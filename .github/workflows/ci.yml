@@ -103,6 +103,20 @@ jobs:
               - 'go.mod'
               - 'go.sum'
 
+      - name: Check database tooling on the deployment host
+        id: db_tools
+        if: steps.changes.outputs.apigateway == 'true'
+        run: |
+          if command -v psql >/dev/null 2>&1; then
+            echo "psql=available" >> "$GITHUB_OUTPUT"
+          else
+            echo "psql=not found on PATH" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Report psql version when installed on the runner
+        if: steps.db_tools.outputs.psql == 'available'
+        run: psql --version
+
       - name: Set up QEMU & Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -213,6 +227,15 @@ jobs:
             --env-file /var/www/project-phoenix-v2/.env
             --file "$GITHUB_WORKSPACE/docker-compose.yml"
           )
+
+          # Keep the existing Firebase credential on the host and outside images.
+          firebase_path=/var/www/project-phoenix-v2/internal/service-configs/api-gateway/firebase-auth-key.json
+          if [[ -f "$firebase_path" ]]; then
+            override="$RUNNER_TEMP/phoenix-firebase-$GITHUB_RUN_ID.yml"
+            trap 'rm -f "$override"' EXIT
+            printf 'services:\n  api-gateway:\n    volumes:\n      - "%s:/app/internal/service-configs/api-gateway/firebase-auth-key.json:ro"\n' "$firebase_path" > "$override"
+            compose+=(--file "$override")
+          fi
 
           echo "Deploying locally: ${deploy_targets[*]}"
           "${compose[@]}" pull "${deploy_targets[@]}"

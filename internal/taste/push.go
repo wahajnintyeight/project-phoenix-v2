@@ -2,8 +2,11 @@ package taste
 
 import (
 	"bytes"
-	"database/sql"
+	"context"
 	"encoding/json"
+	"go.mongodb.org/mongo-driver/bson/primitive"
+	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
 	"net/http"
 	"os"
 	"regexp"
@@ -12,16 +15,22 @@ import (
 
 var pushToken = regexp.MustCompile(`^(Expo|Exponent)PushToken\[[a-zA-Z0-9_-]{8,180}\]$`)
 
-func enqueue(tx *sql.Tx, sender, owner, kind string) {
-	// Preserve the primary transaction if the notification queue is unavailable.
-	if _, e := tx.Exec("SAVEPOINT notify_job"); e != nil {
-		return
+func (a *api) enqueue(ctx context.Context, sender, owner, kind string) error {
+	rows, err := a.c("devices").Find(ctx, filter{"owner": owner})
+	if err != nil {
+		return err
 	}
-	if _, e := tx.Exec(`INSERT INTO social.push_jobs(sender,owner,token,kind)
- SELECT $1,owner,token,$3 FROM social.devices WHERE owner=$2`, sender, owner, kind); e != nil {
-		tx.Exec("ROLLBACK TO SAVEPOINT notify_job")
+	defer rows.Close(ctx)
+	for rows.Next(ctx) {
+		var d filter
+		if err = rows.Decode(&d); err != nil {
+			return err
+		}
+		if _, err = a.c("push_jobs").InsertOne(ctx, filter{"owner": owner, "sender": sender, "token": d["_id"], "kind": kind, "due": time.Now(), "attempts": 0}); err != nil {
+			return err
+		}
 	}
-	tx.Exec("RELEASE SAVEPOINT notify_job")
+	return rows.Err()
 }
 func (a *api) pushLoop() {
 	client := &http.Client{Timeout: 6 * time.Second}
@@ -34,19 +43,28 @@ func (a *api) pushLoop() {
 	}
 }
 func (a *api) deliver(client *http.Client) bool {
-	var id int64
-	var token, kind string
-	var ok bool
-	var attempts int
-	err := a.db.QueryRow(`UPDATE social.push_jobs j SET due=now()+interval '2 minutes',attempts=attempts+1
- WHERE id=(SELECT id FROM social.push_jobs WHERE due<=now() ORDER BY due LIMIT 1 FOR UPDATE SKIP LOCKED)
- RETURNING j.id,j.token,j.kind,j.attempts,
- EXISTS(SELECT FROM social.devices WHERE token=j.token AND owner=j.owner)
- AND EXISTS(SELECT FROM social.actions WHERE actor=j.sender AND peer=j.owner AND kind='connect')
- AND NOT EXISTS(SELECT FROM social.actions WHERE actor=j.owner AND peer=j.sender AND kind='block')`).Scan(&id, &token, &kind, &attempts, &ok)
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	var job struct {
+		ID                         primitive.ObjectID `bson:"_id"`
+		Token, Owner, Sender, Kind string
+		Attempts                   int
+	}
+	err := a.c("push_jobs").FindOneAndUpdate(ctx, filter{"due": filter{"$lte": time.Now()}}, filter{"$set": filter{"due": time.Now().Add(2 * time.Minute)}, "$inc": filter{"attempts": 1}}, options.FindOneAndUpdate().SetReturnDocument(options.After)).Decode(&job)
 	if err != nil {
 		return false
 	}
+	id, token, kind, attempts := job.ID, job.Token, job.Kind, job.Attempts
+	err = a.c("devices").FindOne(ctx, filter{"_id": token, "owner": job.Owner}).Err()
+	if err != nil && err != mongo.ErrNoDocuments {
+		return false
+	}
+	rels, e := a.relations(ctx, job.Sender, job.Owner)
+	if e != nil {
+		return false
+	}
+	rel := rels[job.Owner]
+	ok := err == nil && rel.out == "connect" && !rel.blocked()
 	if ok && attempts <= 4 {
 		payload, _ := json.Marshal(map[string]any{"to": token, "body": "You have new activity.", "data": map[string]any{"kind": kind, "id": id}, "channelId": "activity"})
 		req, _ := http.NewRequest("POST", "https://exp.host/--/api/v2/push/send", bytes.NewReader(payload))
@@ -69,11 +87,11 @@ func (a *api) deliver(client *http.Client) bool {
 			return false
 		}
 		if ticket.Data.Details.Error == "DeviceNotRegistered" {
-			a.db.Exec("DELETE FROM social.devices WHERE token=$1", token)
+			a.c("devices").DeleteOne(ctx, filter{"_id": token, "owner": job.Owner})
 		} else if ticket.Data.Status != "ok" {
 			return false
 		}
 	}
-	_, err = a.db.Exec("DELETE FROM social.push_jobs WHERE id=$1", id)
+	_, err = a.c("push_jobs").DeleteOne(ctx, filter{"_id": id})
 	return err == nil
 }
