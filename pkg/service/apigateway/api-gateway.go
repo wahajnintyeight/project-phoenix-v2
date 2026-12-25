@@ -12,6 +12,7 @@ import (
 
 	"project-phoenix/v2/internal/controllers/middleware"
 	internal "project-phoenix/v2/internal/service-configs"
+	"project-phoenix/v2/internal/taste"
 	"project-phoenix/v2/pkg/handler"
 	"project-phoenix/v2/pkg/service"
 
@@ -250,7 +251,7 @@ func (s *APIGatewayService) Start(port string) error {
 	s.router = mux.NewRouter()
 	s.server = &http.Server{
 		Addr:    ":" + port,
-		Handler: s.router,
+		Handler: taste.Mount(s.router, s.serviceConfig.EndpointPrefix),
 	}
 	s.registerRoutes()
 
