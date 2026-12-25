@@ -14,6 +14,8 @@ type profile struct {
 	Tags                                              map[string][]string
 	Score                                             int
 	Shared                                            []string
+	Photos                                            []string
+	Widgets                                           []widget
 }
 
 var fields = map[string]int{"artists": 0, "songs": 0, "albums": 0, "genres": 0, "movies": 1, "shows": 1, "directors": 1, "actors": 1, "film genres": 1, "curious about": 2, "intentions": 3, "languages": 4, "watched": -1, "watchlist": -1}
@@ -26,7 +28,7 @@ func (p *profile) valid(now time.Time) bool {
 	if e != nil || dob.AddDate(18, 0, 0).After(now) || dob.Year() < 1900 || !handle.MatchString(p.Handle) || p.Name == "" || len(p.Name) > 100 || len(p.Bio) > 800 || len(p.Prompt) > 500 || len(p.Country)+len(p.City) > 160 {
 		return false
 	}
-	if len(p.Hidden) > len(fields) {
+	if len(p.Hidden) > len(fields) || !validWidgets(p.Widgets) {
 		return false
 	}
 	for _, k := range p.Hidden {

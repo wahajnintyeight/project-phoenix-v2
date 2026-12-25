@@ -1,0 +1,152 @@
+package taste
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"image/jpeg"
+	"net/http"
+	"slices"
+	"strings"
+	"unicode/utf8"
+
+	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
+)
+
+const (
+	maxPhotos = 6
+	maxJPEG   = 1 << 20
+	maxSide   = 2048
+)
+
+type widget struct{ Kind, Title, Body string }
+
+func validWidgets(items []widget) bool {
+	if len(items) > 4 {
+		return false
+	}
+	for i := range items {
+		w := &items[i]
+		switch w.Kind {
+		case "song", "film", "prompt", "playlist", "quote", "show":
+		default:
+			return false
+		}
+		w.Title = strings.TrimSpace(w.Title)
+		w.Body = strings.TrimSpace(w.Body)
+		if w.Title == "" && w.Body == "" || utf8.RuneCountInString(w.Title) > 80 || utf8.RuneCountInString(w.Body) > 240 {
+			return false
+		}
+	}
+	return true
+}
+
+type photo struct {
+	ID    string `bson:"_id"`
+	Owner string
+	JPEG  []byte
+}
+
+// Decode dimensions first to bound memory. Re-encoding drops camera location,
+// EXIF thumbnails, comments and bytes appended after the image.
+func cleanJPEG(raw []byte) ([]byte, error) {
+	if len(raw) == 0 || len(raw) > maxJPEG {
+		return nil, invalid
+	}
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(raw))
+	if err != nil || cfg.Width < 1 || cfg.Height < 1 || cfg.Width > maxSide || cfg.Height > maxSide {
+		return nil, invalid
+	}
+	src, err := jpeg.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil, invalid
+	}
+	var out bytes.Buffer
+	for _, quality := range []int{88, 74, 58, 42} {
+		out.Reset()
+		if err = jpeg.Encode(&out, src, &jpeg.Options{Quality: quality}); err != nil {
+			return nil, invalid
+		}
+		if out.Len() <= maxJPEG {
+			return out.Bytes(), nil
+		}
+	}
+	return nil, invalid
+}
+
+func (a *api) updatePhotos(ctx context.Context, p profile, r *http.Request) (profile, error) {
+	if r.Method == http.MethodPost {
+		if len(p.Photos) >= maxPhotos {
+			return p, invalid
+		}
+		var request struct{ JPEG []byte }
+		if !read(r, &request) {
+			return p, invalid
+		}
+		data, err := cleanJPEG(request.JPEG)
+		if err != nil {
+			return p, err
+		}
+		var key [16]byte
+		if _, err = rand.Read(key[:]); err != nil {
+			return p, err
+		}
+		id := hex.EncodeToString(key[:])
+		if _, err = a.c("photos").InsertOne(ctx, photo{id, p.ID, data}); err != nil {
+			return p, err
+		}
+		p.Photos = append(p.Photos, id)
+	} else {
+		var request struct{ Photos []string }
+		if !read(r, &request) || request.Photos == nil || len(request.Photos) > maxPhotos {
+			return p, invalid
+		}
+		for i, id := range request.Photos {
+			if !slices.Contains(p.Photos, id) || slices.Contains(request.Photos[:i], id) {
+				return p, invalid
+			}
+		}
+		if _, err := a.c("photos").DeleteMany(ctx, filter{"owner": p.ID, "_id": filter{"$nin": request.Photos}}); err != nil {
+			return p, err
+		}
+		p.Photos = request.Photos
+	}
+	res, err := a.c("profiles").UpdateOne(ctx, filter{"_id": p.ID}, filter{"$set": filter{"data.photos": p.Photos}})
+	if err == nil && res.MatchedCount != 1 {
+		err = mongo.ErrNoDocuments
+	}
+	return p, err
+}
+
+func (a *api) getPhoto(ctx context.Context, viewer, id string) (map[string]string, error) {
+	if len(id) != 32 {
+		return nil, invalid
+	}
+	if _, err := hex.DecodeString(id); err != nil {
+		return nil, invalid
+	}
+	// Check membership against the current profile even for previously issued IDs.
+	var owner member
+	err := a.c("profiles").FindOne(ctx, filter{"data.photos": id}, options.FindOne().SetProjection(filter{"_id": 1, "data.visible": 1})).Decode(&owner)
+	if err != nil {
+		return nil, err
+	}
+	if owner.ID != viewer {
+		relationships, err := a.relations(ctx, viewer, owner.ID)
+		if err != nil {
+			return nil, err
+		}
+		relation := relationships[owner.ID]
+		if relation.blocked() || (!owner.Data.Visible && !relation.friends()) {
+			return nil, mongo.ErrNoDocuments
+		}
+	}
+	var img photo
+	if err = a.c("photos").FindOne(ctx, filter{"_id": id, "owner": owner.ID}).Decode(&img); err != nil {
+		return nil, err
+	}
+	return map[string]string{"JPEG": base64.StdEncoding.EncodeToString(img.JPEG)}, nil
+}

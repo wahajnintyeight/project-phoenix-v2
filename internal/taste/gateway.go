@@ -3,23 +3,22 @@ package taste
 import (
 	"bytes"
 	"context"
-
 	"encoding/json"
 	"errors"
-	firebase "firebase.google.com/go"
-
-	"github.com/gorilla/websocket"
-	"go.mongodb.org/mongo-driver/bson"
-	"go.mongodb.org/mongo-driver/mongo"
-	"google.golang.org/api/option"
 	"io"
 	"log"
 	"net/http"
 	"os"
-	"project-phoenix/v2/internal/db"
 	"strings"
 	"sync"
 	"time"
+
+	firebase "firebase.google.com/go"
+	"github.com/gorilla/websocket"
+	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
+	"google.golang.org/api/option"
+	"project-phoenix/v2/internal/db"
 )
 
 type identity struct {
@@ -60,6 +59,7 @@ func Mount(next http.Handler, prefix string) http.Handler {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Social-API", "1")
 		w.Header().Set("X-Social-Storage", "mongo")
+		w.Header().Set("X-Social-Features", "profile-photos, profile-widgets")
 		if h == nil {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
@@ -152,7 +152,15 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		a.live(w, r, user.uid, token)
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 32768)
+	limit := int64(32768)
+	if r.Method == http.MethodPost && r.URL.Path == "/photos" {
+		limit = 1400000 // 1 MiB JPEG encoded as base64 plus the JSON envelope
+		if !a.allow("upload:"+user.uid, 20) {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	var result any
 	var peer string
 	if r.Method == "GET" {
