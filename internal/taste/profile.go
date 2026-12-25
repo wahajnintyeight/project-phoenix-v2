@@ -1,10 +1,6 @@
 package taste
 
 import (
-	"database/sql"
-	"encoding/json"
-	"errors"
-	"github.com/lib/pq"
 	"math"
 	"regexp"
 	"strings"
@@ -49,29 +45,6 @@ func (p *profile) valid(now time.Time) bool {
 		}
 	}
 	return true
-}
-func save(tx *sql.Tx, uid string, p profile) (any, error) {
-	if !p.valid(time.Now().UTC()) {
-		return nil, invalid
-	}
-	dob := p.DOB
-	p.ID = ""
-	p.DOB = ""
-	p.Shared = nil
-	p.Score = 0
-	b, _ := json.Marshal(p)
-	err := tx.QueryRow(`INSERT INTO social.profiles(uid,handle,dob,data,visible) VALUES($1,$2,$3,$4,$5)
- ON CONFLICT(uid) DO UPDATE SET handle=excluded.handle,data=excluded.data,visible=excluded.visible
- WHERE social.profiles.dob=excluded.dob RETURNING id`, uid, p.Handle, dob, b, p.Visible).Scan(&p.ID)
-	var pe *pq.Error
-	if errors.As(err, &pe) && pe.Code == "23505" {
-		return nil, conflict
-	}
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, invalid
-	}
-	p.DOB = dob
-	return p, err
 }
 func public(p profile) profile {
 	p.DOB = ""

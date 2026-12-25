@@ -2,14 +2,14 @@ package taste
 
 import (
 	"context"
-	"database/sql"
+
 	"encoding/json"
 	"fmt"
 	"github.com/gorilla/websocket"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
+
 	"strings"
 	"testing"
 	"time"
@@ -36,26 +36,8 @@ func TestMatching(t *testing.T) {
 	}
 }
 func TestSocial(t *testing.T) {
-	dsn := os.Getenv("SOCIAL_TEST_DSN")
-	if dsn == "" {
-		t.Skip("set SOCIAL_TEST_DSN to a disposable empty database")
-	}
-	db, e := sql.Open("postgres", dsn)
-	if e != nil {
-		t.Fatal(e)
-	}
-	defer db.Close()
-	run := func(f string) {
-		b, e := os.ReadFile(f)
-		if e != nil {
-			t.Fatal(e)
-		}
-		if _, e = db.Exec(string(b)); e != nil {
-			t.Fatal(e)
-		}
-	}
-	run("up.sql")
-	defer run("down.sql")
+	db := testDatabase(t)
+	var e error
 	a := &api{db: db, verify: func(_ context.Context, s string) (identity, error) {
 		if s == "bad" {
 			return identity{}, denied
@@ -117,8 +99,8 @@ func TestSocial(t *testing.T) {
 	if _, _, e = socket.ReadMessage(); e != nil {
 		t.Fatal(e)
 	}
-	var jobs int
-	if e = db.QueryRow("SELECT count(*) FROM social.push_jobs WHERE kind='message'").Scan(&jobs); e != nil || jobs != 1 {
+	var jobs int64
+	if jobs, e = a.c("push_jobs").CountDocuments(context.Background(), filter{"kind": "message"}); e != nil || jobs != 1 {
 		t.Fatal("push dedup", jobs, e)
 	}
 	client := &http.Client{Transport: ticketTransport{t}}

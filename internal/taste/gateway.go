@@ -1,19 +1,22 @@
 package taste
 
 import (
+	"bytes"
 	"context"
-	"crypto/sha256"
-	"database/sql"
+
 	"encoding/json"
 	"errors"
 	firebase "firebase.google.com/go"
-	"fmt"
+
 	"github.com/gorilla/websocket"
+	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
 	"google.golang.org/api/option"
 	"io"
 	"log"
 	"net/http"
 	"os"
+	"project-phoenix/v2/internal/db"
 	"strings"
 	"sync"
 	"time"
@@ -24,20 +27,22 @@ type identity struct {
 	recent bool
 }
 type api struct {
-	db        *sql.DB
+	db        *mongo.Database
 	verify    func(context.Context, string) (identity, error)
 	weights   [5]float64
 	mu        sync.Mutex
 	listeners map[string]map[chan bool]bool
 	counts    map[string]int
 	minute    int64
+	indexMu   sync.Mutex
+	prepared  bool
 }
 
 func Mount(next http.Handler, prefix string) http.Handler {
-	dsn := os.Getenv("SOCIAL_DATABASE_URL")
+	dsn := os.Getenv("MONGO_URI")
 	route := prefix + "/social"
 	var h *api
-	if dsn != "" {
+	if dsn != "" && os.Getenv("MONGO_DB_NAME") != "" && os.Getenv("SOCIAL_ENABLED") != "false" {
 		var err error
 		h, err = newAPI(dsn)
 		if err != nil {
@@ -54,6 +59,7 @@ func Mount(next http.Handler, prefix string) http.Handler {
 		}
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Social-API", "1")
+		w.Header().Set("X-Social-Storage", "mongo")
 		if h == nil {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
@@ -61,7 +67,7 @@ func Mount(next http.Handler, prefix string) http.Handler {
 		if r.Method == http.MethodGet && r.URL.Path == route+"/ready" {
 			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 			defer cancel()
-			if _, err := h.db.ExecContext(ctx, `SELECT 1 FROM social.profiles, social.actions, social.events, social.devices, social.push_jobs, social.reports LIMIT 0`); err != nil {
+			if err := h.db.RunCommand(ctx, bson.M{"ping": 1}).Err(); err != nil {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
@@ -81,12 +87,12 @@ func newAPI(dsn string) (*api, error) {
 	if e != nil {
 		return nil, e
 	}
-	db, e := sql.Open("postgres", dsn)
+	pool, e := db.NewMongoDB(dsn, os.Getenv("MONGO_DB_NAME"))
 	if e != nil {
 		return nil, e
 	}
-	db.SetMaxOpenConns(12)
-	a := &api{db: db, weights: [5]float64{35, 35, 15, 10, 5}}
+	database := pool.Client.Database(os.Getenv("MONGO_DB_NAME"))
+	a := &api{db: database, weights: [5]float64{35, 35, 15, 10, 5}}
 	if raw := os.Getenv("SOCIAL_WEIGHTS"); raw != "" {
 		var w []float64
 		if json.Unmarshal([]byte(raw), &w) != nil || len(w) != 5 {
@@ -147,15 +153,36 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 32768)
-	tx, e := a.db.BeginTx(ctx, nil)
-	if e != nil {
-		w.WriteHeader(503)
-		return
-	}
-	defer tx.Rollback()
-	result, peer, e := a.route(tx, user, r)
-	if e == nil {
-		e = tx.Commit()
+	var result any
+	var peer string
+	if r.Method == "GET" {
+		result, peer, e = a.route(ctx, user, r)
+	} else {
+		data, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(400)
+			return
+		}
+		if err = a.prepare(ctx); err != nil {
+			w.WriteHeader(503)
+			return
+		}
+		session, err := a.db.Client().StartSession()
+		if err != nil {
+			w.WriteHeader(503)
+			return
+		}
+		defer session.EndSession(ctx)
+		result, e = session.WithTransaction(ctx, func(sc mongo.SessionContext) (any, error) {
+			r.Body = io.NopCloser(bytes.NewReader(data))
+			var reply any
+			var err error
+			reply, peer, err = a.route(sc, user, r)
+			return reply, err
+		})
+		if mongo.IsDuplicateKeyError(e) {
+			e = conflict
+		}
 	}
 	if e != nil {
 		code := 503
@@ -166,7 +193,7 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			code = 403
 		case conflict:
 			code = 409
-		case sql.ErrNoRows:
+		case mongo.ErrNoDocuments:
 			code = 404
 		}
 		w.WriteHeader(code)
@@ -255,10 +282,4 @@ func (a *api) live(w http.ResponseWriter, r *http.Request, uid, token string) {
 			}
 		}
 	}
-}
-func pairID(x, y string) string {
-	if x > y {
-		x, y = y, x
-	}
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(x+y)))
 }
