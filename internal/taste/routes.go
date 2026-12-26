@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
@@ -64,6 +65,21 @@ func (a *api) prepare(ctx context.Context) error {
 }
 func (a *api) route(ctx context.Context, u identity, r *http.Request) (any, string, error) {
 	path := r.Method + " " + r.URL.Path
+	if path == "GET /catalog/music/search" {
+		q := strings.TrimSpace(r.URL.Query().Get("q"))
+		market := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("market")))
+		if utf8.RuneCountInString(q) < 2 || utf8.RuneCountInString(q) > 100 || !spotifyMarket.MatchString(market) {
+			return nil, "", invalid
+		}
+		if !a.allow("spotify:"+u.uid, 40) {
+			return nil, "", tooManyRequests
+		}
+		if a.spotify == nil {
+			return nil, "", spotifyNotConfigured
+		}
+		items, err := a.spotify.search(ctx, q, market)
+		return items, "", err
+	}
 	var m member
 	err := a.c("profiles").FindOne(ctx, filter{"uid": u.uid}).Decode(&m)
 	if err != nil && err != mongo.ErrNoDocuments {

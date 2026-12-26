@@ -27,6 +27,7 @@ type identity struct {
 }
 type api struct {
 	db        *mongo.Database
+	spotify   *spotifyClient
 	verify    func(context.Context, string) (identity, error)
 	weights   [5]float64
 	mu        sync.Mutex
@@ -92,7 +93,7 @@ func newAPI(dsn string) (*api, error) {
 		return nil, e
 	}
 	database := pool.Client.Database(os.Getenv("MONGO_DB_NAME"))
-	a := &api{db: database, weights: [5]float64{35, 35, 15, 10, 5}}
+	a := &api{db: database, spotify: newSpotifyClient(), weights: [5]float64{35, 35, 15, 10, 5}}
 	if raw := os.Getenv("SOCIAL_WEIGHTS"); raw != "" {
 		var w []float64
 		if json.Unmarshal([]byte(raw), &w) != nil || len(w) != 5 {
@@ -203,6 +204,18 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			code = 409
 		case mongo.ErrNoDocuments:
 			code = 404
+		case tooManyRequests:
+			code = http.StatusTooManyRequests
+		}
+		var provider *spotifyProviderError
+		if errors.As(e, &provider) {
+			code = http.StatusBadGateway
+			if provider.status == http.StatusTooManyRequests {
+				code = http.StatusTooManyRequests
+				if provider.retryAfter != "" {
+					w.Header().Set("Retry-After", provider.retryAfter)
+				}
+			}
 		}
 		w.WriteHeader(code)
 		return

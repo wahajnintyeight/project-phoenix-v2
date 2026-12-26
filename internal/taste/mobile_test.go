@@ -42,6 +42,7 @@ func TestMobileUI(t *testing.T) {
 		}
 		return identity{s, true}, nil
 	}}
+	a.spotify = testSpotifyClient(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Header().Set("X-Social-API", "1"); a.ServeHTTP(w, r) }))
 	defer server.Close()
 	cmd := exec.Command("node", filepath.Join("node_modules", "jest", "bin", "jest.js"), "--runInBand", "--config", "jest.config.cjs")
