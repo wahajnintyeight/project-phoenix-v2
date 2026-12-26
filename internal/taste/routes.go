@@ -103,8 +103,9 @@ func (a *api) route(ctx context.Context, u identity, r *http.Request) (any, stri
 			return nil, "", invalid
 		}
 		p.ID = m.ID
-		// Only the photo endpoints may change the ordered references.
+		// Only the photo and Spotify endpoints may change these.
 		p.Photos = append([]string{}, m.Data.Photos...)
+		p.Spotify = m.Data.Spotify
 		if p.Widgets == nil {
 			p.Widgets = []widget{}
 		}
@@ -130,6 +131,12 @@ func (a *api) route(ctx context.Context, u identity, r *http.Request) (any, stri
 		return image, "", err
 	}
 	switch path {
+	case "GET /spotify":
+		start, err := a.spotify.start(q.Get("state"))
+		return start, "", err
+	case "POST /spotify", "DELETE /spotify":
+		saved, err := a.connectSpotify(ctx, m, r)
+		return saved, "", err
 	case "POST /photos", "PUT /photos":
 		result, err := a.updatePhotos(ctx, m.Data, r)
 		return result, "", err

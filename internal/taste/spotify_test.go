@@ -1,6 +1,7 @@
 package taste
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"io"
@@ -12,15 +13,33 @@ import (
 
 func testSpotifyClient(t *testing.T) *spotifyClient {
 	t.Helper()
+	var client *spotifyClient
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/token" {
-			io.WriteString(w, `{"access_token":"test-token","expires_in":3600}`)
+		switch r.URL.Path {
+		case "/token":
+			if r.FormValue("grant_type") == "authorization_code" && (r.FormValue("code") != "good" && r.FormValue("code") != "refused" || r.FormValue("redirect_uri") != client.redirect) {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			io.WriteString(w, `{"access_token":"`+cmp.Or(r.FormValue("code"), "test-token")+`","expires_in":3600}`)
+			return
+		case "/top/artists", "/top/tracks":
+			if r.Header.Get("Authorization") != "Bearer good" {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			if r.URL.Path == "/top/artists" {
+				io.WriteString(w, `{"items":[{"id":"a","name":"GIVĒON","external_urls":{"spotify":"https://open.spotify.com/artist/a"}},{"id":"b","name":"Odd link","external_urls":{"spotify":"javascript:1"}}]}`)
+			} else {
+				io.WriteString(w, `{"items":[{"id":"t","name":"Heartbreak Anniversary","artists":[{"name":"GIVĒON"}],"external_urls":{"spotify":"https://open.spotify.com/track/t"}}]}`)
+			}
 			return
 		}
 		io.WriteString(w, `{"artists":{"items":[{"id":"artist-mitski","name":"Mitski","external_urls":{"spotify":"https://open.spotify.com/artist/artist-mitski"}}]},"tracks":{"items":[{"id":"track-love","name":"My Love Mine All Mine","artists":[{"name":"Mitski"}],"external_urls":{"spotify":"https://open.spotify.com/track/track-love"}}]},"albums":{"items":[{"id":"album-land","name":"The Land Is Inhospitable and So Are We","artists":[{"name":"Mitski"}],"external_urls":{"spotify":"https://open.spotify.com/album/album-land"}}]}}`)
 	}))
 	t.Cleanup(server.Close)
-	return &spotifyClient{clientID: "test-client", clientSecret: "test-secret", tokenURL: server.URL + "/token", searchURL: server.URL + "/search", http: server.Client()}
+	client = &spotifyClient{clientID: "test-client", clientSecret: "test-secret", tokenURL: server.URL + "/token", searchURL: server.URL + "/search", authorizeURL: server.URL + "/authorize", topURL: server.URL + "/top", redirect: "socialmobile://spotify", http: server.Client()}
+	return client
 }
 
 func TestSpotifySearchNormalizesCatalogItemsAndReusesToken(t *testing.T) {

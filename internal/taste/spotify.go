@@ -34,6 +34,9 @@ type spotifyClient struct {
 	clientSecret string
 	tokenURL     string
 	searchURL    string
+	authorizeURL string
+	topURL       string
+	redirect     string
 	http         *http.Client
 	mu           sync.Mutex
 	token        string
@@ -46,6 +49,9 @@ func newSpotifyClient() *spotifyClient {
 		clientSecret: strings.TrimSpace(os.Getenv("SPOTIFY_CLIENT_SECRET")),
 		tokenURL:     "https://accounts.spotify.com/api/token",
 		searchURL:    "https://api.spotify.com/v1/search",
+		authorizeURL: "https://accounts.spotify.com/authorize",
+		topURL:       "https://api.spotify.com/v1/me/top",
+		redirect:     strings.TrimSpace(os.Getenv("SPOTIFY_REDIRECT_URI")),
 		http:         &http.Client{Timeout: 7 * time.Second},
 	}
 }

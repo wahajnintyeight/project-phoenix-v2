@@ -164,7 +164,7 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	var result any
 	var peer string
-	if r.Method == "GET" {
+	if r.Method == "GET" || r.URL.Path == "/spotify" {
 		result, peer, e = a.route(ctx, user, r)
 	} else {
 		data, err := io.ReadAll(r.Body)
