@@ -41,16 +41,16 @@ func GetInstance() *Redis {
 			WriteTimeout: 500 * time.Millisecond,
 			PoolSize:     10,
 		})
+		// Keep the client even if the initial health check fails. go-redis
+		// reconnects on later operations, and callers can handle command errors.
+		redisObj.client = client
 
 		pingCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 		pingRes, err := client.Ping(pingCtx).Result()
 		cancel()
 		if err != nil {
 			log.Println("Unable to connect to Redis: ", err)
-			_ = client.Close()
-			return
 		} else {
-			redisObj.client = client
 			log.Println("Initialized Redis Connection | Ping Response: ", pingRes)
 		}
 	})
