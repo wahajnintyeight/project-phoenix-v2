@@ -60,7 +60,7 @@ func Mount(next http.Handler, prefix string) http.Handler {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Social-API", "1")
 		w.Header().Set("X-Social-Storage", "mongo")
-		w.Header().Set("X-Social-Features", "profile-photos, profile-widgets")
+		w.Header().Set("X-Social-Features", "profile-photos, profile-widgets, photo-captions, blind-swap")
 		if h == nil {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return

@@ -44,6 +44,34 @@ func validWidgets(items []widget) bool {
 	return true
 }
 
+const maxCaption = 240
+
+// validCaptions keeps captions only for photos that remain. A supplied map
+// replaces the old one entirely; blank entries clear a caption.
+func validCaptions(photos []string, current, supplied map[string]string) (map[string]string, bool) {
+	source := current
+	if supplied != nil {
+		source = supplied
+	}
+	out := map[string]string{}
+	for id, text := range source {
+		if !slices.Contains(photos, id) {
+			if supplied != nil {
+				return nil, false
+			}
+			continue
+		}
+		text = strings.TrimSpace(text)
+		if utf8.RuneCountInString(text) > maxCaption {
+			return nil, false
+		}
+		if text != "" {
+			out[id] = text
+		}
+	}
+	return out, true
+}
+
 type photo struct {
 	ID    string `bson:"_id"`
 	Owner string
@@ -100,7 +128,10 @@ func (a *api) updatePhotos(ctx context.Context, p profile, r *http.Request) (pro
 		}
 		p.Photos = append(p.Photos, id)
 	} else {
-		var request struct{ Photos []string }
+		var request struct {
+			Photos   []string
+			Captions map[string]string
+		}
 		if !read(r, &request) || request.Photos == nil || len(request.Photos) > maxPhotos {
 			return p, invalid
 		}
@@ -113,8 +144,13 @@ func (a *api) updatePhotos(ctx context.Context, p profile, r *http.Request) (pro
 			return p, err
 		}
 		p.Photos = request.Photos
+		captions, ok := validCaptions(p.Photos, p.Captions, request.Captions)
+		if !ok {
+			return p, invalid
+		}
+		p.Captions = captions
 	}
-	res, err := a.c("profiles").UpdateOne(ctx, filter{"_id": p.ID}, filter{"$set": filter{"data.photos": p.Photos}})
+	res, err := a.c("profiles").UpdateOne(ctx, filter{"_id": p.ID}, filter{"$set": filter{"data.photos": p.Photos, "data.captions": p.Captions}})
 	if err == nil && res.MatchedCount != 1 {
 		err = mongo.ErrNoDocuments
 	}

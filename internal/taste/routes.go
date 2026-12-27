@@ -47,7 +47,7 @@ func (a *api) prepare(ctx context.Context) error {
 	for name, models := range map[string][]mongo.IndexModel{
 		"profiles":  {{Keys: bson.D{{Key: "data.photos", Value: 1}}}, {Keys: bson.D{{Key: "uid", Value: 1}}, Options: options.Index().SetUnique(true)}, {Keys: bson.D{{Key: "data.handle", Value: 1}}, Options: options.Index().SetUnique(true)}, {Keys: bson.D{{Key: "data.visible", Value: 1}, {Key: "country", Value: 1}}}},
 		"actions":   {{Keys: bson.D{{Key: "actor", Value: 1}, {Key: "peer", Value: 1}}, Options: options.Index().SetUnique(true)}, {Keys: bson.D{{Key: "peer", Value: 1}}}},
-		"events":    {{Keys: bson.D{{Key: "sender", Value: 1}, {Key: "nonce", Value: 1}}, Options: options.Index().SetUnique(true)}, {Keys: bson.D{{Key: "sender", Value: 1}, {Key: "seq", Value: -1}}}, {Keys: bson.D{{Key: "peer", Value: 1}, {Key: "seq", Value: -1}}}, {Keys: bson.D{{Key: "room", Value: 1}}}},
+		"events":    {{Keys: bson.D{{Key: "sender", Value: 1}, {Key: "nonce", Value: 1}}, Options: options.Index().SetUnique(true)}, {Keys: bson.D{{Key: "sender", Value: 1}, {Key: "room", Value: 1}}, Options: options.Index().SetUnique(true).SetPartialFilterExpression(bson.D{{Key: "kind", Value: "pick"}})}, {Keys: bson.D{{Key: "sender", Value: 1}, {Key: "seq", Value: -1}}}, {Keys: bson.D{{Key: "peer", Value: 1}, {Key: "seq", Value: -1}}}, {Keys: bson.D{{Key: "room", Value: 1}}}},
 		"devices":   {{Keys: bson.D{{Key: "owner", Value: 1}}}},
 		"photos":    {{Keys: bson.D{{Key: "owner", Value: 1}}}},
 		"reports":   {{Keys: bson.D{{Key: "reporter", Value: 1}, {Key: "subject", Value: 1}}, Options: options.Index().SetUnique(true)}},
@@ -106,6 +106,7 @@ func (a *api) route(ctx context.Context, u identity, r *http.Request) (any, stri
 		// Only the photo and Spotify endpoints may change these.
 		p.Photos = append([]string{}, m.Data.Photos...)
 		p.Spotify = m.Data.Spotify
+		p.Captions = m.Data.Captions
 		if p.Widgets == nil {
 			p.Widgets = []widget{}
 		}
