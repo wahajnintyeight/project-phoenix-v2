@@ -17,6 +17,7 @@ type profile struct {
 	Photos                                            []string
 	Widgets                                           []widget
 	Spotify                                           *spotifyTaste
+	Captions                                          map[string]string
 }
 
 var fields = map[string]int{"artists": 0, "songs": 0, "albums": 0, "genres": 0, "movies": 1, "shows": 1, "directors": 1, "actors": 1, "film genres": 1, "curious about": 2, "intentions": 3, "languages": 4, "watched": -1, "watchlist": -1}

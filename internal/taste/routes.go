@@ -45,13 +45,14 @@ func (a *api) prepare(ctx context.Context) error {
 	}
 
 	for name, models := range map[string][]mongo.IndexModel{
-		"profiles":  {{Keys: bson.D{{Key: "data.photos", Value: 1}}}, {Keys: bson.D{{Key: "uid", Value: 1}}, Options: options.Index().SetUnique(true)}, {Keys: bson.D{{Key: "data.handle", Value: 1}}, Options: options.Index().SetUnique(true)}, {Keys: bson.D{{Key: "data.visible", Value: 1}, {Key: "country", Value: 1}}}},
-		"actions":   {{Keys: bson.D{{Key: "actor", Value: 1}, {Key: "peer", Value: 1}}, Options: options.Index().SetUnique(true)}, {Keys: bson.D{{Key: "peer", Value: 1}}}},
-		"events":    {{Keys: bson.D{{Key: "sender", Value: 1}, {Key: "nonce", Value: 1}}, Options: options.Index().SetUnique(true)}, {Keys: bson.D{{Key: "sender", Value: 1}, {Key: "seq", Value: -1}}}, {Keys: bson.D{{Key: "peer", Value: 1}, {Key: "seq", Value: -1}}}, {Keys: bson.D{{Key: "room", Value: 1}}}},
-		"devices":   {{Keys: bson.D{{Key: "owner", Value: 1}}}},
-		"photos":    {{Keys: bson.D{{Key: "owner", Value: 1}}}},
-		"reports":   {{Keys: bson.D{{Key: "reporter", Value: 1}, {Key: "subject", Value: 1}}, Options: options.Index().SetUnique(true)}},
-		"push_jobs": {{Keys: bson.D{{Key: "due", Value: 1}}}},
+		"profiles":     {{Keys: bson.D{{Key: "data.photos", Value: 1}}}, {Keys: bson.D{{Key: "uid", Value: 1}}, Options: options.Index().SetUnique(true)}, {Keys: bson.D{{Key: "data.handle", Value: 1}}, Options: options.Index().SetUnique(true)}, {Keys: bson.D{{Key: "data.visible", Value: 1}, {Key: "country", Value: 1}}}},
+		"actions":      {{Keys: bson.D{{Key: "actor", Value: 1}, {Key: "peer", Value: 1}}, Options: options.Index().SetUnique(true)}, {Keys: bson.D{{Key: "peer", Value: 1}}}},
+		"events":       {{Keys: bson.D{{Key: "sender", Value: 1}, {Key: "nonce", Value: 1}}, Options: options.Index().SetUnique(true)}, {Keys: bson.D{{Key: "sender", Value: 1}, {Key: "room", Value: 1}}, Options: options.Index().SetUnique(true).SetPartialFilterExpression(bson.D{{Key: "kind", Value: "pick"}})}, {Keys: bson.D{{Key: "sender", Value: 1}, {Key: "seq", Value: -1}}}, {Keys: bson.D{{Key: "peer", Value: 1}, {Key: "seq", Value: -1}}}, {Keys: bson.D{{Key: "room", Value: 1}}}},
+		"devices":      {{Keys: bson.D{{Key: "owner", Value: 1}}}},
+		"photos":       {{Keys: bson.D{{Key: "owner", Value: 1}}}, {Keys: bson.D{{Key: "key", Value: 1}}}},
+		"photo_checks": {{Keys: bson.D{{Key: "due", Value: 1}}}},
+		"reports":      {{Keys: bson.D{{Key: "reporter", Value: 1}, {Key: "subject", Value: 1}}, Options: options.Index().SetUnique(true)}},
+		"push_jobs":    {{Keys: bson.D{{Key: "due", Value: 1}}}},
 	} {
 		if _, e := a.c(name).Indexes().CreateMany(ctx, models); e != nil {
 			return e
@@ -106,6 +107,7 @@ func (a *api) route(ctx context.Context, u identity, r *http.Request) (any, stri
 		// Only the photo and Spotify endpoints may change these.
 		p.Photos = append([]string{}, m.Data.Photos...)
 		p.Spotify = m.Data.Spotify
+		p.Captions = m.Data.Captions
 		if p.Widgets == nil {
 			p.Widgets = []widget{}
 		}
@@ -127,7 +129,7 @@ func (a *api) route(ctx context.Context, u identity, r *http.Request) (any, stri
 	}
 	q := r.URL.Query()
 	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/photos/") {
-		image, err := a.getPhoto(ctx, m.ID, strings.TrimPrefix(r.URL.Path, "/photos/"))
+		image, err := a.getPhoto(ctx, m.ID, strings.TrimPrefix(r.URL.Path, "/photos/"), q.Get("link") == "1")
 		return image, "", err
 	}
 	switch path {
@@ -175,7 +177,7 @@ func (a *api) route(ctx context.Context, u identity, r *http.Request) (any, stri
 }
 func either(id, k1, k2 string) filter { return filter{"$or": []filter{{k1: id}, {k2: id}}} }
 func (a *api) erase(ctx context.Context, id string) error {
-	if _, err := a.c("photos").DeleteMany(ctx, filter{"owner": id}); err != nil {
+	if err := a.removePhotos(ctx, filter{"owner": id}); err != nil {
 		return err
 	}
 	for name, f := range map[string]filter{"profiles": {"_id": id}, "actions": either(id, "actor", "peer"), "devices": {"owner": id}, "push_jobs": either(id, "owner", "sender"), "events": either(id, "sender", "peer"), "reports": either(id, "reporter", "subject")} {

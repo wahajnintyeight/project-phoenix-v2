@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 type event struct {
@@ -102,19 +103,30 @@ func (a *api) act(ctx context.Context, id string, x action) (any, string, error)
 			if e != nil {
 				return nil, "", invalid
 			}
-			e = a.c("events").FindOne(ctx, filter{"seq": seq, "peer": id, "sender": x.Peer, "kind": filter{"$ne": "read"}}).Err()
+			var target event
+			e = a.c("events").FindOne(ctx, filter{"seq": seq, "peer": id, "sender": x.Peer, "kind": filter{"$ne": "read"}}).Decode(&target)
 			if e == mongo.ErrNoDocuments {
 				return nil, "", invalid
 			}
 			if e != nil {
 				return nil, "", e
 			}
+			// A pick can only be acknowledged once it has been revealed to the reader.
+			if target.Kind == "pick" {
+				shown, e := a.concealPicks(ctx, id, []event{target})
+				if e != nil {
+					return nil, "", e
+				}
+				if len(shown) == 0 {
+					return nil, "", invalid
+				}
+			}
 		}
 	case "invite":
 		if x.Room != x.Nonce || (x.Body != "Music" && x.Body != "Movies" && x.Body != "Mixed") {
 			return nil, "", invalid
 		}
-	case "join", "recommend", "react", "finish":
+	case "join", "recommend", "react", "finish", "pick":
 		if !uuid.MatchString(x.Room) {
 			return nil, "", invalid
 		}
@@ -141,8 +153,19 @@ func (a *api) act(ctx context.Context, id string, x action) (any, string, error)
 		if host == "" {
 			return nil, "", mongo.ErrNoDocuments
 		}
-		if ended || x.Kind == "join" && (joined || host == id) || x.Kind != "join" && !joined || ((x.Kind == "recommend" || x.Kind == "react") && x.Body == "") {
+		if ended || x.Kind == "join" && (joined || host == id) || x.Kind != "join" && !joined || ((x.Kind == "recommend" || x.Kind == "react" || x.Kind == "pick") && x.Body == "") {
 			return nil, "", denied
+		}
+		if x.Kind == "pick" {
+			// Blind swap: one secret title per member per room, at most 100 characters.
+			if utf8.RuneCountInString(x.Body) > 100 {
+				return nil, "", invalid
+			}
+			if e = a.c("events").FindOne(ctx, filter{"sender": id, "room": x.Room, "kind": "pick"}).Err(); e == nil {
+				return nil, "", conflict
+			} else if e != mongo.ErrNoDocuments {
+				return nil, "", e
+			}
 		}
 	default:
 		return nil, "", invalid
@@ -193,6 +216,39 @@ func (a *api) history(ctx context.Context, id, peer, before string, export bool)
 		return nil, err
 	}
 	out := []event{}
-	err = rows.All(ctx, &out)
-	return out, err
+	if err = rows.All(ctx, &out); err != nil || export {
+		return out, err
+	}
+	return a.concealPicks(ctx, id, out)
+}
+
+// A friend's swap pick stays hidden until the viewer has made their own pick
+// in the same room, so neither side can wait and copy.
+func (a *api) concealPicks(ctx context.Context, id string, rows []event) ([]event, error) {
+	rooms := []string{}
+	for _, e := range rows {
+		if e.Kind == "pick" && e.Sender != id {
+			rooms = append(rooms, e.Room)
+		}
+	}
+	if len(rooms) == 0 {
+		return rows, nil
+	}
+	mine, err := a.c("events").Distinct(ctx, "room", filter{"sender": id, "kind": "pick", "room": filter{"$in": rooms}})
+	if err != nil {
+		return nil, err
+	}
+	revealed := map[string]bool{}
+	for _, r := range mine {
+		if s, ok := r.(string); ok {
+			revealed[s] = true
+		}
+	}
+	out := rows[:0]
+	for _, e := range rows {
+		if e.Kind != "pick" || e.Sender == id || revealed[e.Room] {
+			out = append(out, e)
+		}
+	}
+	return out, nil
 }

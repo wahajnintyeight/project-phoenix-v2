@@ -132,7 +132,6 @@ func (s *S3Service) UploadFile(
 		Key:         aws.String(key),
 		Body:        bytes.NewReader(fileData),
 		ContentType: aws.String(mimeType),
-		// Auto-delete via lifecycle policy is handled in S3 bucket config
 		Metadata: map[string]string{
 			"uploadTime": time.Now().UTC().Format(time.RFC3339),
 		},
@@ -193,4 +192,42 @@ func (s *S3Service) DeleteFile(ctx context.Context, key string) error {
 
 	log.Printf(" File deleted from S3: %s", key)
 	return nil
+}
+
+// Put uploads a file without logging its key or creating a shareable URL.
+func (s *S3Service) Put(ctx context.Context, key string, data []byte, mimeType string) error {
+	_, err := s.client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket:      aws.String(s.bucketName),
+		Key:         aws.String(key),
+		Body:        bytes.NewReader(data),
+		ContentType: aws.String(mimeType),
+	})
+	return err
+}
+
+// Link returns a temporary URL for one file. It is signed locally, without a
+// request to S3, and is not logged because it grants access.
+func (s *S3Service) Link(ctx context.Context, key string, ttl time.Duration) (string, error) {
+	link, err := s3.NewPresignClient(s.client).PresignGetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(s.bucketName),
+		Key:    aws.String(key),
+	}, s3.WithPresignExpires(ttl))
+	if err != nil {
+		return "", err
+	}
+	return link.URL, nil
+}
+
+// Get downloads a file, failing if it is larger than limit bytes.
+func (s *S3Service) Get(ctx context.Context, key string, limit int64) ([]byte, error) {
+	out, err := s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(s.bucketName), Key: aws.String(key)})
+	if err != nil {
+		return nil, err
+	}
+	defer out.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(out.Body, limit+1))
+	if err == nil && int64(len(data)) > limit {
+		err = fmt.Errorf("file is larger than %d bytes", limit)
+	}
+	return data, err
 }

@@ -18,6 +18,7 @@ import (
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
 	"google.golang.org/api/option"
+	"project-phoenix/v2/internal/aws"
 	"project-phoenix/v2/internal/db"
 )
 
@@ -28,6 +29,7 @@ type identity struct {
 type api struct {
 	db        *mongo.Database
 	spotify   *spotifyClient
+	photos    photoStore
 	verify    func(context.Context, string) (identity, error)
 	weights   [5]float64
 	mu        sync.Mutex
@@ -47,9 +49,18 @@ func Mount(next http.Handler, prefix string) http.Handler {
 		h, err = newAPI(dsn)
 		if err != nil {
 			log.Print("Social gateway unavailable. Check configuration.")
-		} else if os.Getenv("SOCIAL_PUSH") == "true" {
-			go h.pushLoop()
+		} else {
+			if os.Getenv("SOCIAL_PUSH") == "true" {
+				go h.pushLoop()
+			}
+			if h.photos != nil {
+				go h.photoLoop()
+			}
 		}
+	}
+	photos := "mongo"
+	if h != nil && h.photos != nil {
+		photos = "s3"
 	}
 	social := http.StripPrefix(route, h)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -60,7 +71,8 @@ func Mount(next http.Handler, prefix string) http.Handler {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Social-API", "1")
 		w.Header().Set("X-Social-Storage", "mongo")
-		w.Header().Set("X-Social-Features", "profile-photos, profile-widgets")
+		w.Header().Set("X-Social-Photos", photos)
+		w.Header().Set("X-Social-Features", "profile-photos, profile-widgets, photo-captions, blind-swap")
 		if h == nil {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
@@ -94,6 +106,11 @@ func newAPI(dsn string) (*api, error) {
 	}
 	database := pool.Client.Database(os.Getenv("MONGO_DB_NAME"))
 	a := &api{db: database, spotify: newSpotifyClient(), weights: [5]float64{35, 35, 15, 10, 5}}
+	if store, _, e := aws.NewS3ServiceFromEnv(); e == nil {
+		a.photos = store
+	} else {
+		log.Print("S3 is not configured. Social photos stay in MongoDB.")
+	}
 	if raw := os.Getenv("SOCIAL_WEIGHTS"); raw != "" {
 		var w []float64
 		if json.Unmarshal([]byte(raw), &w) != nil || len(w) != 5 {
