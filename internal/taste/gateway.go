@@ -50,9 +50,7 @@ func Mount(next http.Handler, prefix string) http.Handler {
 		if err != nil {
 			log.Print("Social gateway unavailable. Check configuration.")
 		} else {
-			if os.Getenv("SOCIAL_PUSH") == "true" {
-				go h.pushLoop()
-			}
+			go h.pushLoop()
 			if h.photos != nil {
 				go h.photoLoop()
 			}
