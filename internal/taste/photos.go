@@ -75,7 +75,9 @@ func validCaptions(photos []string, current, supplied map[string]string) (map[st
 type photo struct {
 	ID    string `bson:"_id"`
 	Owner string
-	JPEG  []byte
+	// Where the image is: an object key, or the bytes when it is in MongoDB.
+	Key  string `bson:",omitempty"`
+	JPEG []byte `bson:",omitempty"`
 }
 
 // Decode dimensions first to bound memory. Re-encoding drops camera location,
@@ -123,7 +125,7 @@ func (a *api) updatePhotos(ctx context.Context, p profile, r *http.Request) (pro
 			return p, err
 		}
 		id := hex.EncodeToString(key[:])
-		if _, err = a.c("photos").InsertOne(ctx, photo{id, p.ID, data}); err != nil {
+		if _, err = a.c("photos").InsertOne(ctx, a.place(photo{ID: id, Owner: p.ID}, data)); err != nil {
 			return p, err
 		}
 		p.Photos = append(p.Photos, id)
@@ -140,7 +142,7 @@ func (a *api) updatePhotos(ctx context.Context, p profile, r *http.Request) (pro
 				return p, invalid
 			}
 		}
-		if _, err := a.c("photos").DeleteMany(ctx, filter{"owner": p.ID, "_id": filter{"$nin": request.Photos}}); err != nil {
+		if err := a.removePhotos(ctx, filter{"owner": p.ID, "_id": filter{"$nin": request.Photos}}); err != nil {
 			return p, err
 		}
 		p.Photos = request.Photos
@@ -157,7 +159,9 @@ func (a *api) updatePhotos(ctx context.Context, p profile, r *http.Request) (pro
 	return p, err
 }
 
-func (a *api) getPhoto(ctx context.Context, viewer, id string) (map[string]string, error) {
+// getPhoto returns a temporary link when the client accepts one and the image is
+// in the photo store. Otherwise it returns the image itself.
+func (a *api) getPhoto(ctx context.Context, viewer, id string, link bool) (map[string]string, error) {
 	if len(id) != 32 {
 		return nil, invalid
 	}
@@ -184,5 +188,16 @@ func (a *api) getPhoto(ctx context.Context, viewer, id string) (map[string]strin
 	if err = a.c("photos").FindOne(ctx, filter{"_id": id, "owner": owner.ID}).Decode(&img); err != nil {
 		return nil, err
 	}
-	return map[string]string{"JPEG": base64.StdEncoding.EncodeToString(img.JPEG)}, nil
+	if link && img.Key != "" && a.photos != nil {
+		url, err := a.photos.Link(ctx, img.Key, linkTTL)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]string{"URL": url}, nil
+	}
+	data, err := a.readPhoto(ctx, img)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]string{"JPEG": base64.StdEncoding.EncodeToString(data)}, nil
 }
