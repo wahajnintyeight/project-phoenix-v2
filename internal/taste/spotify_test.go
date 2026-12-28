@@ -38,7 +38,7 @@ func testSpotifyClient(t *testing.T) *spotifyClient {
 		io.WriteString(w, `{"artists":{"items":[{"id":"artist-mitski","name":"Mitski","external_urls":{"spotify":"https://open.spotify.com/artist/artist-mitski"}}]},"tracks":{"items":[{"id":"track-love","name":"My Love Mine All Mine","artists":[{"name":"Mitski"}],"external_urls":{"spotify":"https://open.spotify.com/track/track-love"}}]},"albums":{"items":[{"id":"album-land","name":"The Land Is Inhospitable and So Are We","artists":[{"name":"Mitski"}],"external_urls":{"spotify":"https://open.spotify.com/album/album-land"}}]}}`)
 	}))
 	t.Cleanup(server.Close)
-	client = &spotifyClient{clientID: "test-client", clientSecret: "test-secret", tokenURL: server.URL + "/token", searchURL: server.URL + "/search", authorizeURL: server.URL + "/authorize", topURL: server.URL + "/top", redirect: "socialmobile://spotify", http: server.Client()}
+	client = &spotifyClient{clientID: "test-client", clientSecret: "test-secret", tokenURL: server.URL + "/token", searchURL: server.URL + "/search", authorizeURL: server.URL + "/authorize", topURL: server.URL + "/top", redirect: "tunescene://spotify", http: server.Client()}
 	return client
 }
 
