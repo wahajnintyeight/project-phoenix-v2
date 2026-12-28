@@ -205,6 +205,19 @@ func (s *S3Service) Put(ctx context.Context, key string, data []byte, mimeType s
 	return err
 }
 
+// Link returns a temporary URL for one file. It is signed locally, without a
+// request to S3, and is not logged because it grants access.
+func (s *S3Service) Link(ctx context.Context, key string, ttl time.Duration) (string, error) {
+	link, err := s3.NewPresignClient(s.client).PresignGetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(s.bucketName),
+		Key:    aws.String(key),
+	}, s3.WithPresignExpires(ttl))
+	if err != nil {
+		return "", err
+	}
+	return link.URL, nil
+}
+
 // Get downloads a file, failing if it is larger than limit bytes.
 func (s *S3Service) Get(ctx context.Context, key string, limit int64) ([]byte, error) {
 	out, err := s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(s.bucketName), Key: aws.String(key)})

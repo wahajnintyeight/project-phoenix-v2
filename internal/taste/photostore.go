@@ -18,15 +18,19 @@ import (
 type photoStore interface {
 	Put(ctx context.Context, key string, data []byte, mimeType string) error
 	Get(ctx context.Context, key string, limit int64) ([]byte, error)
+	Link(ctx context.Context, key string, ttl time.Duration) (string, error)
 	DeleteFile(ctx context.Context, key string) error
 }
+
+// How long a photo link works. The app asks for a new one after 10 minutes.
+const linkTTL = 15 * time.Minute
 
 // Objects are checked this long after an upload starts or a photo is removed.
 // It must exceed the time any request or upload can still be running.
 const checkDelay = 10 * time.Minute
 
-// The bucket may allow public reads, so an object name works like a password:
-// it is random, unrelated to the photo ID, and never sent to clients.
+// Names are random and unrelated to the photo ID. The bucket policy must keep
+// tunescene/ private: a link contains the name, and only its signature expires.
 func objectKey() (string, error) {
 	var b [32]byte
 	if _, err := rand.Read(b[:]); err != nil {

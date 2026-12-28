@@ -129,7 +129,7 @@ func (a *api) route(ctx context.Context, u identity, r *http.Request) (any, stri
 	}
 	q := r.URL.Query()
 	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/photos/") {
-		image, err := a.getPhoto(ctx, m.ID, strings.TrimPrefix(r.URL.Path, "/photos/"))
+		image, err := a.getPhoto(ctx, m.ID, strings.TrimPrefix(r.URL.Path, "/photos/"), q.Get("link") == "1")
 		return image, "", err
 	}
 	switch path {

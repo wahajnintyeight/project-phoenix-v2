@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
@@ -40,6 +41,9 @@ func (m *memoryStore) Get(_ context.Context, key string, _ int64) ([]byte, error
 	}
 	return nil, errors.New("missing")
 }
+func (m *memoryStore) Link(_ context.Context, key string, _ time.Duration) (string, error) {
+	return "https://signed.test/" + key, nil
+}
 func (m *memoryStore) DeleteFile(_ context.Context, key string) error {
 	m.Lock()
 	defer m.Unlock()
@@ -51,11 +55,12 @@ func TestPhotoStorage(t *testing.T) {
 	ctx := context.Background()
 	store := &memoryStore{files: map[string][]byte{}}
 	a := &api{db: testDatabase(t), photos: store, verify: func(_ context.Context, s string) (identity, error) { return identity{s, true}, nil }}
+	who := "ari"
 	call := func(method, path string, body any, status int) []byte {
 		t.Helper()
 		data, _ := json.Marshal(body)
 		r := httptest.NewRequest(method, path, bytes.NewReader(data))
-		r.Header.Set("Authorization", "Bearer ari")
+		r.Header.Set("Authorization", "Bearer "+who)
 		w := httptest.NewRecorder()
 		a.ServeHTTP(w, r)
 		if w.Code != status {
@@ -91,7 +96,19 @@ func TestPhotoStorage(t *testing.T) {
 		if strings.Contains(key, p.Photos[0]) || strings.Contains(string(call("GET", "/me", nil, 200)), key) {
 			t.Fatal("object key is exposed")
 		}
+		var reply map[string]string
+		must(json.Unmarshal(call("GET", "/photos/"+p.Photos[0]+"?link=1", nil, 200), &reply))
+		if reply["URL"] != "https://signed.test/"+key || reply["JPEG"] != "" {
+			t.Fatal("expected only a link", reply)
+		}
 	}
+	// Links are only issued to people who may see the photo.
+	p.Visible = false
+	call("PUT", "/me", p, 200)
+	who = "tala"
+	call("PUT", "/me", profile{Name: "Tala", Handle: "tala", DOB: "1995-01-01", Visible: true}, 200)
+	call("GET", "/photos/"+p.Photos[0]+"?link=1", nil, 404)
+	who = "ari"
 	// A failing store keeps the upload in MongoDB, still readable.
 	store.down = true
 	p = upload(2)
@@ -151,11 +168,26 @@ func TestPhotoBucket(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, readErr := store.Get(ctx, key, maxJPEG)
+	// The signed link opens the image. The same address without it must not.
+	link, linkErr := store.Link(ctx, key, time.Minute)
+	status := func(url string) int {
+		r, err := http.Get(url)
+		if err != nil {
+			return 0
+		}
+		r.Body.Close()
+		return r.StatusCode
+	}
+	bare, _, _ := strings.Cut(link, "?")
+	signed, open := status(link), status(bare)
 	if err = store.DeleteFile(ctx, key); err != nil {
 		t.Fatal(err)
 	}
 	if readErr != nil || base64.StdEncoding.EncodeToString(got) != base64.StdEncoding.EncodeToString(want) {
 		t.Fatal("round trip failed", readErr)
+	}
+	if linkErr != nil || signed != 200 || open != 403 {
+		t.Fatalf("signed link %d, unsigned address %d (want 200 and 403)", signed, open)
 	}
 	if _, err = store.Get(ctx, key, maxJPEG); err == nil {
 		t.Fatal("object still there after deletion")

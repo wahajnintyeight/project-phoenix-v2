@@ -159,7 +159,9 @@ func (a *api) updatePhotos(ctx context.Context, p profile, r *http.Request) (pro
 	return p, err
 }
 
-func (a *api) getPhoto(ctx context.Context, viewer, id string) (map[string]string, error) {
+// getPhoto returns a temporary link when the client accepts one and the image is
+// in the photo store. Otherwise it returns the image itself.
+func (a *api) getPhoto(ctx context.Context, viewer, id string, link bool) (map[string]string, error) {
 	if len(id) != 32 {
 		return nil, invalid
 	}
@@ -185,6 +187,13 @@ func (a *api) getPhoto(ctx context.Context, viewer, id string) (map[string]strin
 	var img photo
 	if err = a.c("photos").FindOne(ctx, filter{"_id": id, "owner": owner.ID}).Decode(&img); err != nil {
 		return nil, err
+	}
+	if link && img.Key != "" && a.photos != nil {
+		url, err := a.photos.Link(ctx, img.Key, linkTTL)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]string{"URL": url}, nil
 	}
 	data, err := a.readPhoto(ctx, img)
 	if err != nil {
