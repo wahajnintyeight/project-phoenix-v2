@@ -22,9 +22,12 @@ type ticketTransport struct {
 
 func (m ticketTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	b, _ := io.ReadAll(r.Body)
-	var p struct{ Title, Body string }
+	var p struct{ Title, Body, Priority string }
 	if err := json.Unmarshal(b, &p); err != nil {
 		m.t.Fatal(err)
+	}
+	if p.Priority != "high" {
+		m.t.Fatal("a sleeping phone would miss this")
 	}
 	*m.sent = append(*m.sent, p.Title+": "+p.Body)
 	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"data":{"status":"ok"}}`))}, nil

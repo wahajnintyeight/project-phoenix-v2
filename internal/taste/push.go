@@ -71,7 +71,9 @@ func (a *api) deliver(client *http.Client) bool {
 		}
 	}
 	if title != "" {
-		payload, _ := json.Marshal(map[string]any{"to": token, "title": title, "body": body, "data": map[string]any{"kind": kind, "id": id, "peer": job.Push.Sender}, "channelId": "activity"})
+		// Android holds back normal priority while a phone sleeps, and may close the
+		// app before it can show the notification.
+		payload, _ := json.Marshal(map[string]any{"to": token, "title": title, "body": body, "data": map[string]any{"kind": kind, "id": id, "peer": job.Push.Sender}, "channelId": "activity", "priority": "high"})
 		req, _ := http.NewRequest("POST", "https://exp.host/--/api/v2/push/send", bytes.NewReader(payload))
 		req.Header.Set("Content-Type", "application/json")
 		if key := os.Getenv("EXPO_ACCESS_TOKEN"); key != "" {
