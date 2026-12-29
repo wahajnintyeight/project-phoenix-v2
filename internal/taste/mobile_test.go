@@ -34,6 +34,15 @@ func TestMobileUI(t *testing.T) {
 	if root == "" {
 		t.Skip("requires sibling mobile app")
 	}
+	// Both Jest projects use the same fixed account IDs.
+	for _, platform := range []string{"android", "ios"} {
+		t.Run(platform, func(t *testing.T) {
+			runMobileUI(t, root, platform)
+		})
+	}
+}
+
+func runMobileUI(t *testing.T, root, platform string) {
 	db := testDatabase(t)
 	testUser := regexp.MustCompile("^qa[0-9]{2}$")
 	a := &api{db: db, weights: [5]float64{35, 35, 15, 10, 5}, verify: func(_ context.Context, s string) (identity, error) {
@@ -46,10 +55,10 @@ func TestMobileUI(t *testing.T) {
 	a.music = &testCatalogue{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Header().Set("X-Social-API", "1"); a.ServeHTTP(w, r) }))
 	defer server.Close()
-	cmd := exec.Command("node", filepath.Join("node_modules", "jest", "bin", "jest.js"), "--runInBand", "--config", "jest.config.cjs")
+	cmd := exec.Command("node", filepath.Join("node_modules", "jest", "bin", "jest.js"), "--runInBand", "--config", "jest.config.cjs", "--selectProjects", platform)
 	// Limits a run to one file while working on it.
 	if only := os.Getenv("SOCIAL_UI_ONLY"); only != "" {
-		cmd.Args = append(cmd.Args, only)
+		cmd.Args = append(cmd.Args, "--", only)
 	}
 	cmd.Dir = root
 	cmd.Env = append(os.Environ(), "SOCIAL_UI_URL="+server.URL, "EXPO_NO_DOTENV=1")
