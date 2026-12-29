@@ -316,9 +316,11 @@ func TestRooms(t *testing.T) {
 		t.Fatal("a blocked guest is still named", s)
 	}
 	call("other", "GET", path, nil, 200)
-	now.Add(20_000)
-	call("fourth", "GET", path, nil, 200)
-	call("other", "GET", path, nil, 200)
+	for range 2 {
+		now.Add(10_000)
+		call("fourth", "GET", path, nil, 200)
+		call("other", "GET", path, nil, 200)
+	}
 	now.Add(11_000)
 	call("other", "GET", path, nil, 404)
 	if r = view(call("fourth", "GET", path, nil, 200)); r.Host != fourth {
