@@ -6,7 +6,7 @@ VERSION = re.compile(r"(?:\(|\[|\s[-–—]\s)(live|remix|cover|karaoke|sped up|
 
 
 def artwork(item):
-    images = item.get("thumbnails") or []
+    images = item.get("thumbnails") or item.get("thumbnail") or []
     if not images:
         return ""
     url = images[-1].get("url", "")
@@ -17,15 +17,25 @@ def people(items):
     return [{"ID": x.get("id") or "", "Name": x.get("name") or ""} for x in items or [] if isinstance(x, dict)]
 
 
+def duration(value):
+    parts = str(value or "").split(":")
+    if len(parts) not in (2, 3) or not all(x.isdigit() for x in parts):
+        return 0
+    total = 0
+    for part in parts:
+        total = total * 60 + int(part)
+    return total
+
+
 def music(item, kind=None):
     kind = kind or {"song": "song", "album": "album", "artist": "artist"}.get(item.get("resultType"), "song")
-    title = item.get("title") or item.get("name") or ""
+    title = item.get("title") or item.get("name") or item.get("artist") or ""
     ident = item.get("videoId") if kind == "song" else item.get("browseId")
     album = item.get("album")
     match = VERSION.search(title)
     return {"ID": ident or "", "Type": kind, "Title": title, "Artists": people(item.get("artists")),
             "Album": {"ID": album.get("id") or "", "Name": album.get("name") or ""} if isinstance(album, dict) else None,
-            "Artwork": artwork(item), "Duration": item.get("duration_seconds") or 0,
+            "Artwork": artwork(item), "Duration": item.get("duration_seconds") or duration(item.get("length")),
             "Year": str(item.get("year") or ""), "Explicit": bool(item.get("isExplicit")),
             "Disc": item.get("discNumber") or 0, "Number": item.get("trackNumber") or 0,
             "Playable": kind == "song" and bool(ident and VIDEO.fullmatch(ident)) and item.get("isAvailable", True),

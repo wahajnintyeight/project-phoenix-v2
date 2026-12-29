@@ -19,4 +19,5 @@ def test_routes_offline(monkeypatch):
         assert client.get("/tracks/abcdefghijk").json() == {"ID": "abcdefghijk"}
         assert client.get("/tracks/invalid").status_code == 400
         assert client.get("/search", params={"q": "x", "type": "bad"}).status_code == 400
-        assert client.get("/tracks/zzzzzzzzzzz").status_code == 502
+        assert client.get("/tracks/zzzzzzzzzzz").status_code == 404
+

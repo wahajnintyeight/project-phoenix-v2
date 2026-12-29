@@ -1,4 +1,6 @@
 from abc import ABC, abstractmethod
+from functools import partial
+import requests
 from ytmusicapi import YTMusic
 from normalize import artwork, music, people
 
@@ -16,7 +18,9 @@ class Provider(ABC):
 
 class YTProvider(Provider):
     def __init__(self):
-        self.yt = YTMusic()
+        session = requests.Session()
+        session.request = partial(session.request, timeout=8)
+        self.yt = YTMusic(requests_session=session)
 
     def search(self, query, kind, limit):
         rows = self.yt.search(query, filter=kind, limit=limit + 1)
@@ -24,9 +28,16 @@ class YTProvider(Provider):
 
     def album(self, ident):
         data = self.yt.get_album(ident)
+        tracks = []
+        for row in data.get("tracks") or []:
+            row = dict(row)
+            row["album"] = row.get("album") or {"id": ident, "name": data.get("title") or ""}
+            row["thumbnails"] = row.get("thumbnails") or data.get("thumbnails")
+            row["artists"] = row.get("artists") or data.get("artists")
+            tracks.append(music(row))
         return {"ID": ident, "Title": data.get("title") or "", "Artists": people(data.get("artists")),
                 "Artwork": artwork(data), "Year": str(data.get("year") or ""),
-                "Tracks": [music(x) for x in data.get("tracks") or []]}
+                "Tracks": tracks}
 
     def artist(self, ident):
         data = self.yt.get_artist(ident)
@@ -37,12 +48,10 @@ class YTProvider(Provider):
                 "Albums": section("albums", "album"), "Singles": section("singles", "album"), "Partial": True}
 
     def track(self, ident):
-        # Search is metadata only; get_song can return streaming URLs.
-        rows = self.yt.search(ident, filter="songs", limit=20)
-        for item in rows:
-            if item.get("videoId") == ident:
-                return music(item)
-        raise LookupError("track metadata unavailable")
+        rows = self.yt.get_watch_playlist(ident, limit=1).get("tracks") or []
+        if not rows or rows[0].get("videoId") != ident:
+            raise LookupError("track not found")
+        return music(rows[0])
 
 
 class FixtureProvider(Provider):

@@ -2,7 +2,9 @@ import asyncio
 import re
 import time
 from collections import OrderedDict
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import Response
 from provider import YTProvider
 from normalize import VIDEO
 
@@ -36,9 +38,16 @@ async def fetch(key, ttl, operation):
         inflight[key] = asyncio.create_task(run())
     try:
         return await asyncio.wait_for(asyncio.shield(inflight[key]), timeout=10)
+    except LookupError as exc:
+        raise HTTPException(status_code=404) from exc
     except Exception as exc:
         status = getattr(getattr(exc, "response", None), "status_code", None)
         raise HTTPException(status_code=429 if status == 429 else 502) from exc
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, exc: RequestValidationError):
+    return Response(status_code=400)
 
 
 @app.get("/health")
