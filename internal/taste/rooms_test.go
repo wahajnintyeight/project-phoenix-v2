@@ -174,6 +174,7 @@ func TestRooms(t *testing.T) {
 	}
 
 	r := view(call("guest", "GET", path, nil, 200))
+	call("guest", "GET", path+"/", nil, 200)
 	if r.Host != host || r.Status != "playing" || len(r.Members) != 2 || r.Members[1].State != "invited" || r.Queue[0].Track.Title != "Song 1" {
 		t.Fatal(r)
 	}

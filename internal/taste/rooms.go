@@ -92,6 +92,8 @@ func (a *api) listen(ctx context.Context, u identity, r *http.Request) (any, err
 		return nil, invalid
 	}
 	switch r.Method + " " + verb {
+	case "GET ":
+		return a.changeRoom(ctx, me, id, func(*room, int64) error { return nil })
 	case "POST join":
 		return a.changeRoom(ctx, me, id, func(x *room, now int64) error { x.join(me.ID, now); x.settle(now); return nil })
 	case "POST leave":
