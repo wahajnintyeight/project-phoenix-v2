@@ -72,7 +72,7 @@ func (a *api) act(ctx context.Context, id string, x action) (any, string, error)
 			if v.in == "connect" {
 				kind = "friends"
 			}
-			err = a.enqueue(ctx, id, x.Peer, kind)
+			err = a.enqueue(ctx, id, x.Peer, kind, 0)
 		}
 		return true, peer.UID, err
 	}
@@ -177,7 +177,7 @@ func (a *api) act(ctx context.Context, id string, x action) (any, string, error)
 	}
 	_, err = a.c("events").InsertOne(ctx, event{seq.Value, id, x.Peer, x.Kind, x.Body, x.Room, x.Nonce, time.Now().UTC()})
 	if err == nil && x.Kind != "read" {
-		err = a.enqueue(ctx, id, x.Peer, x.Kind)
+		err = a.enqueue(ctx, id, x.Peer, x.Kind, seq.Value)
 	}
 	return true, peer.UID, err
 }

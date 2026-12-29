@@ -15,7 +15,7 @@ import (
 
 var pushToken = regexp.MustCompile(`^(Expo|Exponent)PushToken\[[a-zA-Z0-9_-]{8,180}\]$`)
 
-func (a *api) enqueue(ctx context.Context, sender, owner, kind string) error {
+func (a *api) enqueue(ctx context.Context, sender, owner, kind string, seq int64) error {
 	rows, err := a.c("devices").Find(ctx, filter{"owner": owner})
 	if err != nil {
 		return err
@@ -26,7 +26,7 @@ func (a *api) enqueue(ctx context.Context, sender, owner, kind string) error {
 		if err = rows.Decode(&d); err != nil {
 			return err
 		}
-		if _, err = a.c("push_jobs").InsertOne(ctx, filter{"owner": owner, "sender": sender, "token": d["_id"], "kind": kind, "due": time.Now(), "attempts": 0}); err != nil {
+		if _, err = a.c("push_jobs").InsertOne(ctx, filter{"owner": owner, "sender": sender, "token": d["_id"], "kind": kind, "seq": seq, "due": time.Now(), "attempts": 0}); err != nil {
 			return err
 		}
 	}
@@ -46,27 +46,32 @@ func (a *api) deliver(client *http.Client) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 	var job struct {
-		ID                         primitive.ObjectID `bson:"_id"`
-		Token, Owner, Sender, Kind string
-		Attempts                   int
+		ID   primitive.ObjectID `bson:"_id"`
+		Push pushJob            `bson:",inline"`
 	}
 	err := a.c("push_jobs").FindOneAndUpdate(ctx, filter{"due": filter{"$lte": time.Now()}}, filter{"$set": filter{"due": time.Now().Add(2 * time.Minute)}, "$inc": filter{"attempts": 1}}, options.FindOneAndUpdate().SetReturnDocument(options.After)).Decode(&job)
 	if err != nil {
 		return false
 	}
-	id, token, kind, attempts := job.ID, job.Token, job.Kind, job.Attempts
-	err = a.c("devices").FindOne(ctx, filter{"_id": token, "owner": job.Owner}).Err()
+	id, token, kind, attempts := job.ID, job.Push.Token, job.Push.Kind, job.Push.Attempts
+	err = a.c("devices").FindOne(ctx, filter{"_id": token, "owner": job.Push.Owner}).Err()
 	if err != nil && err != mongo.ErrNoDocuments {
 		return false
 	}
-	rels, e := a.relations(ctx, job.Sender, job.Owner)
+	rels, e := a.relations(ctx, job.Push.Sender, job.Push.Owner)
 	if e != nil {
 		return false
 	}
-	rel := rels[job.Owner]
+	rel := rels[job.Push.Owner]
 	ok := err == nil && rel.out == "connect" && !rel.blocked()
+	title, body := "", ""
 	if ok && attempts <= 4 {
-		payload, _ := json.Marshal(map[string]any{"to": token, "body": "You have new activity.", "data": map[string]any{"kind": kind, "id": id}, "channelId": "activity"})
+		if title, body, e = a.pushText(ctx, job.Push); e != nil {
+			return false
+		}
+	}
+	if title != "" {
+		payload, _ := json.Marshal(map[string]any{"to": token, "title": title, "body": body, "data": map[string]any{"kind": kind, "id": id}, "channelId": "activity"})
 		req, _ := http.NewRequest("POST", "https://exp.host/--/api/v2/push/send", bytes.NewReader(payload))
 		req.Header.Set("Content-Type", "application/json")
 		if key := os.Getenv("EXPO_ACCESS_TOKEN"); key != "" {
@@ -87,7 +92,7 @@ func (a *api) deliver(client *http.Client) bool {
 			return false
 		}
 		if ticket.Data.Details.Error == "DeviceNotRegistered" {
-			a.c("devices").DeleteOne(ctx, filter{"_id": token, "owner": job.Owner})
+			a.c("devices").DeleteOne(ctx, filter{"_id": token, "owner": job.Push.Owner})
 		} else if ticket.Data.Status != "ok" {
 			return false
 		}

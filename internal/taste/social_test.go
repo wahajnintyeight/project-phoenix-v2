@@ -15,13 +15,18 @@ import (
 	"time"
 )
 
-type ticketTransport struct{ t *testing.T }
+type ticketTransport struct {
+	t    *testing.T
+	sent *[]string
+}
 
 func (m ticketTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	b, _ := io.ReadAll(r.Body)
-	if strings.Contains(string(b), "hello") || !strings.Contains(string(b), "new activity") {
-		m.t.Fatal("private notification payload")
+	var p struct{ Title, Body string }
+	if err := json.Unmarshal(b, &p); err != nil {
+		m.t.Fatal(err)
 	}
+	*m.sent = append(*m.sent, p.Title+": "+p.Body)
 	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"data":{"status":"ok"}}`))}, nil
 }
 func TestMatching(t *testing.T) {
@@ -103,9 +108,13 @@ func TestSocial(t *testing.T) {
 	if jobs, e = a.c("push_jobs").CountDocuments(context.Background(), filter{"kind": "message"}); e != nil || jobs != 1 {
 		t.Fatal("push dedup", jobs, e)
 	}
-	client := &http.Client{Transport: ticketTransport{t}}
+	sent := []string{}
+	client := &http.Client{Transport: ticketTransport{t, &sent}}
 	if !a.deliver(client) || !a.deliver(client) || a.deliver(client) {
 		t.Fatal("expected request and message tickets")
+	}
+	if strings.Join(sent, "|") != "one: Wants to connect with you.|one: hello" {
+		t.Fatal("notification text", sent)
 	}
 	if strings.Count(call("two", "GET", "/events", nil, 200), "hello") != 1 {
 		t.Fatal("dedup")
