@@ -373,19 +373,37 @@ func reactionAllowed(s string) bool {
 	return false
 }
 func (a *api) populateQuotes(ctx context.Context, events []event) error {
+	seqs := make([]int64, 0, len(events))
+	for _, e := range events {
+		if e.ReplyTo != 0 {
+			seqs = append(seqs, e.ReplyTo)
+		}
+	}
+	if len(seqs) == 0 {
+		return nil
+	}
+	rows, err := a.c("events").Find(ctx, filter{"seq": filter{"$in": seqs}, "kind": "message"})
+	if err != nil {
+		return err
+	}
+	var targets []event
+	if err := rows.All(ctx, &targets); err != nil {
+		return err
+	}
+	type thread struct {
+		seq           int64
+		first, second string
+	}
+	quotes := make(map[thread]*quote, len(targets))
+	for _, target := range targets {
+		key := thread{target.Seq, min(target.Sender, target.Peer), max(target.Sender, target.Peer)}
+		quotes[key] = &quote{Seq: target.Seq, Sender: target.Sender, Body: target.Body, Deleted: target.Deleted, Attachment: target.Attachment}
+	}
 	for i := range events {
-		if events[i].ReplyTo == 0 {
-			continue
+		e := &events[i]
+		if e.ReplyTo != 0 {
+			e.Quote = quotes[thread{e.ReplyTo, min(e.Sender, e.Peer), max(e.Sender, e.Peer)}]
 		}
-		var target event
-		e := a.c("events").FindOne(ctx, filter{"seq": events[i].ReplyTo, "kind": "message", "$or": []filter{{"sender": events[i].Sender, "peer": events[i].Peer}, {"sender": events[i].Peer, "peer": events[i].Sender}}}).Decode(&target)
-		if e == mongo.ErrNoDocuments {
-			continue
-		}
-		if e != nil {
-			return e
-		}
-		events[i].Quote = &quote{Seq: target.Seq, Sender: target.Sender, Body: target.Body, Deleted: target.Deleted, Attachment: target.Attachment}
 	}
 	return nil
 }

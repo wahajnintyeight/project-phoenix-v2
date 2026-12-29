@@ -2,9 +2,10 @@ package taste
 
 import (
 	"context"
+	"sort"
+
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo/options"
-	"sort"
 )
 
 // One row of the inbox.
@@ -33,75 +34,53 @@ func (a *api) chats(ctx context.Context, me profile) ([]chat, error) {
 	if len(friends) == 0 {
 		return out, nil
 	}
-	rows, err := a.c("profiles").Find(ctx, filter{"_id": filter{"$in": friends}})
-	if err != nil {
-		return out, err
-	}
 	var members []member
-	if err = rows.All(ctx, &members); err != nil {
+	var latest []chatActivity
+	var shown []filter
+	var seen map[string]int64
+	if err := readTogether(ctx, func() error {
+		rows, err := a.c("profiles").Find(ctx, filter{"_id": filter{"$in": friends}})
+		if err != nil {
+			return err
+		}
+		return rows.All(ctx, &members)
+	}, func() error {
+		var err error
+		latest, shown, err = a.chatPreviews(ctx, me.ID, friends)
+		return err
+	}, func() error {
+		var err error
+		seen, err = a.chatReads(ctx, me.ID)
+		return err
+	}); err != nil {
 		return out, err
-	}
-	// A friend's swap pick stays out of the preview and the count until this
-	// member has made their own in that room, as in concealPicks.
-	mine, err := a.c("events").Distinct(ctx, "room", filter{"sender": me.ID, "kind": "pick"})
-	if err != nil {
-		return out, err
-	}
-	shown := []filter{{"kind": filter{"$nin": []string{"read", "pick", "message-reaction", "message-delete"}}}, {"kind": "pick", "sender": me.ID}, {"kind": "pick", "room": filter{"$in": mine}}}
-	var latest []struct {
-		ID   string `bson:"_id"`
-		Last event
-		// The newest thing this member said, which means they saw what came before.
-		Said int64
-	}
-	rows, err = a.c("events").Aggregate(ctx, []filter{
-		{"$match": filter{"$and": []filter{
-			{"$or": []filter{{"sender": me.ID, "peer": filter{"$in": friends}}, {"peer": me.ID, "sender": filter{"$in": friends}}}},
-			{"$or": shown},
-		}}},
-		{"$sort": bson.D{{Key: "seq", Value: -1}}},
-		{"$group": filter{
-			"_id":  filter{"$cond": []any{filter{"$eq": []any{"$sender", me.ID}}, "$peer", "$sender"}},
-			"last": filter{"$first": "$$ROOT"},
-			"said": filter{"$max": filter{"$cond": []any{filter{"$eq": []any{"$sender", me.ID}}, "$seq", 0}}},
-		}},
-	})
-	if err != nil {
-		return out, err
-	}
-	if err = rows.All(ctx, &latest); err != nil {
-		return out, err
-	}
-	var reads []struct {
-		ID   string `bson:"_id"`
-		Upto int64
-	}
-	rows, err = a.c("events").Aggregate(ctx, []filter{
-		{"$match": filter{"sender": me.ID, "kind": "read"}},
-		{"$group": filter{"_id": "$peer", "upto": filter{"$max": filter{"$convert": filter{"input": "$body", "to": "long", "onError": 0, "onNull": 0}}}}},
-	})
-	if err != nil {
-		return out, err
-	}
-	if err = rows.All(ctx, &reads); err != nil {
-		return out, err
-	}
-	seen := map[string]int64{}
-	for _, r := range reads {
-		seen[r.ID] = r.Upto
 	}
 	found := map[string]chat{}
+	unread := make([]func() error, 0, 4)
+	counts := make([]int64, len(latest))
 	for i := range latest {
 		l := latest[i]
-		row := chat{Last: &l.Last}
 		since := max(seen[l.ID], l.Said)
 		if l.Last.Seq > since {
-			row.Unread, err = a.c("events").CountDocuments(ctx, filter{"sender": l.ID, "peer": me.ID, "seq": filter{"$gt": since}, "$or": shown}, options.Count().SetLimit(100))
-			if err != nil {
-				return out, err
+			unread = append(unread, func() error {
+				var err error
+				counts[i], err = a.c("events").CountDocuments(ctx, filter{"sender": l.ID, "peer": me.ID, "seq": filter{"$gt": since}, "$or": shown}, options.Count().SetLimit(100))
+				return err
+			})
+			if len(unread) == cap(unread) {
+				if err := readTogether(ctx, unread...); err != nil {
+					return out, err
+				}
+				unread = unread[:0]
 			}
 		}
-		found[l.ID] = row
+	}
+	if err := readTogether(ctx, unread...); err != nil {
+		return out, err
+	}
+	for i := range latest {
+		l := &latest[i]
+		found[l.ID] = chat{Last: &l.Last, Unread: counts[i]}
 	}
 	for _, m := range members {
 		row := found[m.ID]
@@ -116,4 +95,60 @@ func (a *api) chats(ctx context.Context, me profile) ([]chat, error) {
 		return x.Last.Seq > y.Last.Seq
 	})
 	return out, nil
+}
+
+type chatActivity struct {
+	ID   string `bson:"_id"`
+	Last event
+	// The newest thing this member said, which means they saw what came before.
+	Said int64
+}
+
+func (a *api) chatPreviews(ctx context.Context, id string, friends []string) ([]chatActivity, []filter, error) {
+	// The viewer must have picked before they can see a friend's swap pick.
+	mine, err := a.c("events").Distinct(ctx, "room", filter{"sender": id, "kind": "pick"})
+	if err != nil {
+		return nil, nil, err
+	}
+	shown := []filter{{"kind": filter{"$nin": []string{"read", "pick", "message-reaction", "message-delete"}}}, {"kind": "pick", "sender": id}, {"kind": "pick", "room": filter{"$in": mine}}}
+	rows, err := a.c("events").Aggregate(ctx, []filter{
+		{"$match": filter{"$and": []filter{
+			{"$or": []filter{{"sender": id, "peer": filter{"$in": friends}}, {"peer": id, "sender": filter{"$in": friends}}}},
+			{"$or": shown},
+		}}},
+		{"$sort": bson.D{{Key: "seq", Value: -1}}},
+		{"$group": filter{
+			"_id":  filter{"$cond": []any{filter{"$eq": []any{"$sender", id}}, "$peer", "$sender"}},
+			"last": filter{"$first": "$$ROOT"},
+			"said": filter{"$max": filter{"$cond": []any{filter{"$eq": []any{"$sender", id}}, "$seq", 0}}},
+		}},
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	var latest []chatActivity
+	err = rows.All(ctx, &latest)
+	return latest, shown, err
+}
+
+func (a *api) chatReads(ctx context.Context, id string) (map[string]int64, error) {
+	rows, err := a.c("events").Aggregate(ctx, []filter{
+		{"$match": filter{"sender": id, "kind": "read"}},
+		{"$group": filter{"_id": "$peer", "upto": filter{"$max": filter{"$convert": filter{"input": "$body", "to": "long", "onError": 0, "onNull": 0}}}}},
+	})
+	if err != nil {
+		return nil, err
+	}
+	var reads []struct {
+		ID   string `bson:"_id"`
+		Upto int64
+	}
+	if err := rows.All(ctx, &reads); err != nil {
+		return nil, err
+	}
+	seen := map[string]int64{}
+	for _, r := range reads {
+		seen[r.ID] = r.Upto
+	}
+	return seen, nil
 }

@@ -66,6 +66,9 @@ func (a *api) listen(ctx context.Context, u identity, r *http.Request) (any, err
 	if strings.HasPrefix(r.URL.Path, "/music/") {
 		return a.browse(ctx, u, r)
 	}
+	if roomPoll(r) {
+		return a.pollRoom(ctx, u.uid, strings.TrimPrefix(r.URL.Path, "/rooms/"))
+	}
 	var me member
 	if err := a.c("profiles").FindOne(ctx, filter{"uid": u.uid}).Decode(&me); err != nil {
 		return nil, err
@@ -89,8 +92,6 @@ func (a *api) listen(ctx context.Context, u identity, r *http.Request) (any, err
 		return nil, invalid
 	}
 	switch r.Method + " " + verb {
-	case "GET ":
-		return a.changeRoom(ctx, me, id, func(*room, int64) error { return nil })
 	case "POST join":
 		return a.changeRoom(ctx, me, id, func(x *room, now int64) error { x.join(me.ID, now); x.settle(now); return nil })
 	case "POST leave":
@@ -155,9 +156,16 @@ func (a *api) atomically(ctx context.Context, f func(context.Context) error) err
 // changeRoom loads a room, brings it up to date, makes one change and saves it.
 // Two phones acting at once are kept apart by Rev: the slower one starts again.
 func (a *api) changeRoom(ctx context.Context, me member, id string, f func(*room, int64) error) (*roomView, error) {
+	return a.changeLoadedRoom(ctx, me, id, nil, f)
+}
+
+func (a *api) changeLoadedRoom(ctx context.Context, me member, id string, first *room, f func(*room, int64) error) (*roomView, error) {
 	for try := 0; try < 8; try++ {
 		var x room
-		if err := a.c("rooms").FindOne(ctx, filter{"_id": id, "members.id": me.ID}).Decode(&x); err != nil {
+		if first != nil {
+			x = *first
+			first = nil
+		} else if err := a.c("rooms").FindOne(ctx, filter{"_id": id, "members.id": me.ID}).Decode(&x); err != nil {
 			return nil, err
 		}
 		now := a.millis()
@@ -250,6 +258,9 @@ func (a *api) roomBlocks(ctx context.Context, x *room) ([]string, error) {
 			ids = append(ids, m.ID)
 		}
 	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
 	rows, err := a.c("actions").Find(ctx, filter{"kind": "block", "$or": []filter{{"actor": x.Host, "peer": filter{"$in": ids}}, {"peer": x.Host, "actor": filter{"$in": ids}}}})
 	if err != nil {
 		return nil, err
@@ -276,16 +287,41 @@ func (a *api) showRoom(ctx context.Context, me member, x *room, now int64, chang
 	for _, m := range x.Members {
 		ids = append(ids, m.ID)
 	}
-	rows, err := a.c("profiles").Find(ctx, filter{"_id": filter{"$in": ids}})
-	if err != nil {
-		return nil, err
-	}
 	var found []member
-	if err = rows.All(ctx, &found); err != nil {
-		return nil, err
-	}
-	rels, err := a.relations(ctx, me.ID, "")
-	if err != nil {
+	var rels map[string]relation
+	if err := readTogether(ctx, func() error {
+		rows, err := a.c("profiles").Find(ctx, filter{"_id": filter{"$in": ids}})
+		if err != nil {
+			return err
+		}
+		return rows.All(ctx, &found)
+	}, func() error {
+		relevant := make(map[string]struct{}, len(ids))
+		for _, id := range ids {
+			relevant[id] = struct{}{}
+		}
+		for _, entry := range x.Queue {
+			relevant[entry.By] = struct{}{}
+		}
+		for _, moment := range x.Moments {
+			relevant[moment.By] = struct{}{}
+		}
+		delete(relevant, me.ID)
+		delete(relevant, "")
+		if len(relevant) == 0 {
+			return nil
+		}
+		peers := make([]string, 0, len(relevant))
+		for id := range relevant {
+			peers = append(peers, id)
+		}
+		var err error
+		rels, err = a.readRelations(ctx, me.ID, filter{"$or": []filter{
+			{"actor": me.ID, "peer": filter{"$in": peers}},
+			{"peer": me.ID, "actor": filter{"$in": peers}},
+		}})
+		return err
+	}); err != nil {
 		return nil, err
 	}
 	people := map[string]member{}

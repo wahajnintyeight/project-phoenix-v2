@@ -60,6 +60,10 @@ func TestMobileUI(t *testing.T) {
 	}
 }
 func testDatabase(t *testing.T) *mongo.Database {
+	return testDatabaseWithOptions(t, options.Client())
+}
+
+func testDatabaseWithOptions(t *testing.T, opts *options.ClientOptions) *mongo.Database {
 	uri := os.Getenv("SOCIAL_TEST_MONGO")
 	if uri == "" {
 		t.Skip("set SOCIAL_TEST_MONGO to a local replica set")
@@ -68,7 +72,7 @@ func testDatabase(t *testing.T) *mongo.Database {
 		t.Fatal("only local MongoDB allowed")
 	}
 	ctx := context.Background()
-	client, err := mongo.Connect(ctx, options.Client().ApplyURI(uri))
+	client, err := mongo.Connect(ctx, opts.ApplyURI(uri))
 	if err != nil {
 		t.Fatal(err)
 	}

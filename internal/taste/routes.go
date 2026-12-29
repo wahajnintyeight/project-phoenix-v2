@@ -61,6 +61,12 @@ func (a *api) prepare(ctx context.Context) error {
 		"push_jobs":          {{Keys: bson.D{{Key: "due", Value: 1}}}},
 		"rooms":              {{Keys: bson.D{{Key: "members.id", Value: 1}}}, {Keys: bson.D{{Key: "expires", Value: 1}}, Options: options.Index().SetExpireAfterSeconds(0)}},
 	} {
+		if name == "events" {
+			models = append(models,
+				mongo.IndexModel{Keys: bson.D{{Key: "seq", Value: 1}}},
+				mongo.IndexModel{Keys: bson.D{{Key: "peer", Value: 1}, {Key: "sender", Value: 1}, {Key: "seq", Value: -1}}},
+			)
+		}
 		if _, e := a.c(name).Indexes().CreateMany(ctx, models); e != nil {
 			return e
 		}
@@ -224,6 +230,10 @@ func (a *api) relations(ctx context.Context, id, peer string) (map[string]relati
 	if peer != "" {
 		f = filter{"$or": []filter{{"actor": id, "peer": peer}, {"actor": peer, "peer": id}}}
 	}
+	return a.readRelations(ctx, id, f)
+}
+
+func (a *api) readRelations(ctx context.Context, id string, f filter) (map[string]relation, error) {
 	rows, err := a.c("actions").Find(ctx, f)
 	if err != nil {
 		return nil, err
