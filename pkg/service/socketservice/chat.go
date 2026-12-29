@@ -19,6 +19,7 @@ import (
 	"google.golang.org/api/option"
 	"project-phoenix/v2/internal/enum"
 	"project-phoenix/v2/internal/model"
+	"project-phoenix/v2/internal/signin"
 	"project-phoenix/v2/pkg/helper"
 )
 
@@ -77,7 +78,7 @@ func makeChatAuthorizer() (chatAuthorizer, error) {
 	database := client.Database(name)
 	verify := func(ctx context.Context, token string) (string, error) {
 		t, err := auth.VerifyIDTokenAndCheckRevoked(ctx, token)
-		if err != nil || t == nil || t.UID == "" || (t.Firebase.SignInProvider != "google.com" && t.Firebase.SignInProvider != "apple.com") {
+		if err != nil || !signin.Allowed(t) {
 			return "", chatDenied
 		}
 		return t.UID, nil

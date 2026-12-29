@@ -20,6 +20,7 @@ import (
 	"google.golang.org/api/option"
 	"project-phoenix/v2/internal/aws"
 	"project-phoenix/v2/internal/db"
+	"project-phoenix/v2/internal/signin"
 )
 
 type identity struct {
@@ -129,7 +130,7 @@ func newAPI(dsn string) (*api, error) {
 	}
 	a.verify = func(ctx context.Context, token string) (identity, error) {
 		t, e := auth.VerifyIDTokenAndCheckRevoked(ctx, token)
-		if e != nil || t == nil || t.UID == "" || (t.Firebase.SignInProvider != "google.com" && t.Firebase.SignInProvider != "apple.com") {
+		if e != nil || !signin.Allowed(t) {
 			return identity{}, denied
 		}
 		return identity{t.UID, time.Now().Unix()-t.AuthTime < 300}, nil
