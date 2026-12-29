@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -61,8 +62,15 @@ var videoID = regexp.MustCompile("^[A-Za-z0-9_-]{11}$")
 
 // musicService talks to the Python service on the private container network.
 type musicService struct {
-	base string
-	http *http.Client
+	base   string
+	http   *http.Client
+	mu     sync.Mutex
+	recent map[string]musicReply
+}
+
+type musicReply struct {
+	data  []byte
+	until time.Time
 }
 
 func newMusicService() *musicService {
@@ -70,9 +78,15 @@ func newMusicService() *musicService {
 	if base == "" {
 		base = "http://music-service:8890"
 	}
-	return &musicService{strings.TrimRight(base, "/"), &http.Client{Timeout: 11 * time.Second}}
+	return &musicService{base: strings.TrimRight(base, "/"), http: &http.Client{Timeout: 11 * time.Second}}
 }
 func (s *musicService) get(ctx context.Context, path string, out any) error {
+	s.mu.Lock()
+	saved := s.recent[path]
+	s.mu.Unlock()
+	if time.Now().Before(saved.until) {
+		return json.Unmarshal(saved.data, out)
+	}
 	r, err := http.NewRequestWithContext(ctx, http.MethodGet, s.base+path, nil)
 	if err != nil {
 		return err
@@ -91,10 +105,33 @@ func (s *musicService) get(ctx context.Context, path string, out any) error {
 	default:
 		return &spotifyProviderError{status: res.StatusCode}
 	}
-	if json.NewDecoder(io.LimitReader(res.Body, 4<<20)).Decode(out) != nil {
+	data, err := io.ReadAll(io.LimitReader(res.Body, 4<<20+1))
+	if err != nil || len(data) > 4<<20 || json.Unmarshal(data, out) != nil {
 		return &spotifyProviderError{status: http.StatusBadGateway}
 	}
+	if len(data) <= 128<<10 {
+		s.remember(path, data)
+	}
 	return nil
+}
+
+// Only public catalogue data is shared. Each request still pays its rate limit.
+func (s *musicService) remember(path string, data []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.recent == nil {
+		s.recent = make(map[string]musicReply)
+	}
+	if _, exists := s.recent[path]; !exists && len(s.recent) >= 64 {
+		var oldest string
+		for key, reply := range s.recent {
+			if oldest == "" || reply.until.Before(s.recent[oldest].until) {
+				oldest = key
+			}
+		}
+		delete(s.recent, oldest)
+	}
+	s.recent[path] = musicReply{data, time.Now().Add(2 * time.Minute)}
 }
 func (s *musicService) search(ctx context.Context, q, kind string, limit int) (musicPage, error) {
 	out := musicPage{}

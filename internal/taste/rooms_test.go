@@ -66,6 +66,9 @@ func TestMusicService(t *testing.T) {
 		return 0
 	}
 	status = 404
+	if cached, err := s.search(context.Background(), "a&type=b", "songs", 5); err != nil || len(cached.Items) != 1 {
+		t.Fatalf("cached search: %+v, %v", cached, err)
+	}
 	if _, err = s.track(context.Background(), "x"); err != mongo.ErrNoDocuments {
 		t.Fatal(err)
 	}
