@@ -105,9 +105,7 @@ func (a *api) chats(ctx context.Context, me profile) ([]chat, error) {
 	}
 	for _, m := range members {
 		row := found[m.ID]
-		p := public(m.Data)
-		p.Score, p.Shared = match(me, p, a.weights)
-		row.Person = person{p, "friends"}
+		row.Person = a.describe(me, m, rels[m.ID])
 		out = append(out, row)
 	}
 	sort.SliceStable(out, func(i, j int) bool {

@@ -163,6 +163,9 @@ func (a *api) route(ctx context.Context, u identity, r *http.Request) (any, stri
 	case "GET /people", "GET /connections":
 		out, e := a.list(ctx, m.Data, r)
 		return out, "", e
+	case "GET /requests", "GET /blocked":
+		out, e := a.waiting(ctx, m.Data, path == "GET /blocked")
+		return out, "", e
 	case "GET /chats":
 		out, e := a.chats(ctx, m.Data)
 		return out, "", e
@@ -254,8 +257,16 @@ func (a *api) list(ctx context.Context, me profile, r *http.Request) (page, erro
 	f := filter{"_id": filter{"$gt": after, "$nin": exclude}, "data.visible": true}
 	if r.URL.Path == "/connections" {
 		f = filter{"_id": filter{"$gt": after, "$in": contacts}, "$or": []filter{{"data.visible": true}, {"_id": filter{"$in": friends}}}}
-	} else if country := q.Get("country"); country != "" {
-		f["country"] = strings.ToLower(country)
+	} else {
+		if country := q.Get("country"); country != "" {
+			f["country"] = strings.ToLower(country)
+		}
+		if text := strings.TrimSpace(q.Get("q")); text != "" {
+			if utf8.RuneCountInString(text) > 80 {
+				return out, invalid
+			}
+			f["$or"] = searchFilter(text)
+		}
 	}
 	rows, err := a.c("profiles").Find(ctx, f, options.Find().SetSort(bson.D{{Key: "_id", Value: 1}}).SetLimit(31))
 	if err != nil {
@@ -271,18 +282,7 @@ func (a *api) list(ctx context.Context, me profile, r *http.Request) (page, erro
 		if err = rows.Decode(&m); err != nil {
 			return out, err
 		}
-		p := public(m.Data)
-		p.Score, p.Shared = match(me, p, a.weights)
-		rel := "new"
-		v := rels[p.ID]
-		if v.friends() {
-			rel = "friends"
-		} else if v.out == "connect" {
-			rel = "sent"
-		} else if v.in == "connect" {
-			rel = "incoming"
-		}
-		out.People = append(out.People, person{p, rel})
+		out.People = append(out.People, a.describe(me, m, rels[m.ID]))
 	}
 	sort.SliceStable(out.People, func(i, j int) bool { return out.People[i].Score > out.People[j].Score })
 	return out, rows.Err()

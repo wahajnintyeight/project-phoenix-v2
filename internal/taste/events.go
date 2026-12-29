@@ -55,6 +55,11 @@ func (a *api) act(ctx context.Context, id string, x action) (any, string, error)
 		_, err = a.c("actions").DeleteOne(ctx, edge{id, x.Peer, "pass"})
 		return true, "", err
 	}
+	if x.Kind == "unblock" {
+		// Only lifts this member's own block, and does not restore the connection.
+		_, err = a.c("actions").DeleteOne(ctx, edge{id, x.Peer, "block"})
+		return true, "", err
+	}
 	if x.Kind != "block" && v.blocked() {
 		return nil, "", denied
 	}
