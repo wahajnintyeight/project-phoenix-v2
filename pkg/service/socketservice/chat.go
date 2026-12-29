@@ -76,7 +76,12 @@ func makeChatAuthorizer() (chatAuthorizer, error) {
 		return nil, err
 	}
 	database := client.Database(name)
+	logins := signin.NewLogins(database)
 	verify := func(ctx context.Context, token string) (string, error) {
+		if signin.Own(token) {
+			uid, _, err := logins.Check(ctx, token)
+			return uid, err
+		}
 		t, err := auth.VerifyIDTokenAndCheckRevoked(ctx, token)
 		if err != nil || !signin.Allowed(t) {
 			return "", chatDenied

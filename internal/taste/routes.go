@@ -74,6 +74,11 @@ func (a *api) prepare(ctx context.Context) error {
 	if _, e := a.c("counters").UpdateOne(ctx, filter{"_id": "seq"}, filter{"$setOnInsert": filter{"value": int64(0)}}, options.Update().SetUpsert(true)); e != nil {
 		return e
 	}
+	if a.logins != nil {
+		if e := a.logins.Prepare(ctx); e != nil {
+			return e
+		}
+	}
 	a.prepared = true
 	return nil
 }

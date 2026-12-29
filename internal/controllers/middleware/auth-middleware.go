@@ -35,7 +35,6 @@ func (a *AuthMiddleware) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		log.Println("Auth Middleware | Request URL: ", r.URL.Path)
 		email, hash, ok := r.BasicAuth()
-		log.Println(email, hash)
 		if !ok {
 			log.Println("Auth Middleware | No Basic Auth")
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)

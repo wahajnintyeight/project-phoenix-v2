@@ -34,6 +34,7 @@ type api struct {
 	music             catalogue
 	clock             func() int64
 	verify            func(context.Context, string) (identity, error)
+	logins            *signin.Logins
 	weights           [5]float64
 	mu                sync.Mutex
 	listeners         map[string]map[chan bool]bool
@@ -128,7 +129,12 @@ func newAPI(dsn string) (*api, error) {
 			a.weights[i] = n
 		}
 	}
+	a.logins = signin.NewLogins(database)
 	a.verify = func(ctx context.Context, token string) (identity, error) {
+		if signin.Own(token) {
+			uid, at, e := a.logins.Check(ctx, token)
+			return identity{uid, time.Since(at) < 5*time.Minute}, e
+		}
 		t, e := auth.VerifyIDTokenAndCheckRevoked(ctx, token)
 		if e != nil || !signin.Allowed(t) {
 			return identity{}, denied
@@ -164,7 +170,22 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	user, e := a.verify(ctx, token)
 	if e != nil {
+		// A database that cannot answer has not refused anyone.
+		if signin.Own(token) && e != signin.ErrUnknown {
+			w.WriteHeader(503)
+			return
+		}
 		w.WriteHeader(401)
+		return
+	}
+	if r.Method == http.MethodPost && r.URL.Path == "/logout" {
+		if a.logins != nil && signin.Own(token) {
+			if a.logins.End(ctx, token) != nil {
+				w.WriteHeader(503)
+				return
+			}
+		}
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	key, most := user.uid, 150

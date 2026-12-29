@@ -103,6 +103,8 @@ var responseMessage = map[int]string{
 	1093: "Room Not Updated",
 	1094: "Visits Fetched",
 	1095: "Visits Not Fetched",
+	1096: "Too many attempts. Wait a minute and try again.",
+	1097: "Invalid Email",
 }
 
 type MessageResponse struct {

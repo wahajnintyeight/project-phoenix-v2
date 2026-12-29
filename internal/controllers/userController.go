@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"os"
@@ -11,13 +12,17 @@ import (
 	"project-phoenix/v2/internal/db"
 	"project-phoenix/v2/internal/enum"
 	"project-phoenix/v2/internal/model"
+	"project-phoenix/v2/internal/signin"
 	"project-phoenix/v2/pkg/helper"
+	"strings"
+	"sync"
 	"time"
 
 	firebase "firebase.google.com/go"
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/joho/godotenv"
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
 	"golang.org/x/crypto/bcrypt"
 	"google.golang.org/api/option"
 )
@@ -25,6 +30,8 @@ import (
 type UserController struct {
 	CollectionName string
 	DB             db.DBInterface
+	// One at a time, so two requests cannot both find an address free.
+	registering sync.Mutex
 }
 
 func (u *UserController) GetCollectionName() string {
@@ -36,8 +43,16 @@ func (u *UserController) Register(w http.ResponseWriter, r *http.Request) (int, 
 	registerModel := model.RegisterModel{}
 	decodeErr := json.NewDecoder(r.Body).Decode(&registerModel)
 	if decodeErr == nil {
-		log.Println("Login Body", registerModel)
-		log.Println("Decoded", userModel)
+		registerModel.Email = strings.TrimSpace(registerModel.Email)
+		if !allowSignIn("register:"+proxiedIP(r), 10) {
+			return int(enum.TOO_MANY_ATTEMPTS), "", nil, nil
+		}
+		if !validEmail(registerModel.Email) {
+			return int(enum.INVALID_EMAIL), "", nil, nil
+		}
+		if len(registerModel.Password) < leastPassword || len(registerModel.Password) > mostPassword {
+			return int(enum.INVALID_PASSWORD), "", nil, nil
+		}
 		if registerModel.Password != registerModel.ConfirmPassword {
 			// response.SendResponse(w, http.StatusBadRequest, "Passwords do not match")
 			return int(enum.PASSWORD_MISMATCH), "", nil, nil
@@ -46,7 +61,12 @@ func (u *UserController) Register(w http.ResponseWriter, r *http.Request) (int, 
 		userQuery := map[string]interface{}{
 			"email": registerModel.Email,
 		}
-		user, _ := u.DB.FindOne(userQuery, u.GetCollectionName())
+		u.registering.Lock()
+		defer u.registering.Unlock()
+		user, findErr := u.DB.FindOne(userQuery, u.GetCollectionName())
+		if findErr != nil && !errors.Is(findErr, mongo.ErrNoDocuments) {
+			return int(enum.REGISTER_FAILED), "", nil, findErr
+		}
 		if user == nil {
 			hashedPassword, hashErr := hashPassword(registerModel.Password)
 			if hashErr != nil {
@@ -55,18 +75,19 @@ func (u *UserController) Register(w http.ResponseWriter, r *http.Request) (int, 
 			} else {
 				//save user
 				userModel = registerModel.User
+				// The database names the account, not the caller.
+				userModel.ID = ""
 				userModel.CreatedAt = time.Now()
 				userModel.UpdatedAt = time.Now()
 				userModel.Password = hashedPassword
 
-				log.Println("User Model", userModel)
 				insertedUser, userErr := u.DB.Create(userModel, u.GetCollectionName())
 				if userErr != nil {
 					log.Println("Error while creating user", userErr)
 					return int(enum.REGISTER_FAILED), "", nil, userErr
 				}
-				log.Println("Inserted User", insertedUser)
 				userModel.ID = helper.InterfaceToString(insertedUser["_id"])
+				userModel.Password = ""
 				return int(enum.REGISTERED_SUCCESS), "", userModel, nil
 			}
 		} else {
@@ -87,6 +108,10 @@ func (u *UserController) Login(w http.ResponseWriter, r *http.Request) (int, str
 	userModel := model.User{}
 	decodeErr := json.NewDecoder(r.Body).Decode(&loginModel)
 	if decodeErr == nil {
+		loginModel.Email = strings.TrimSpace(loginModel.Email)
+		if !allowSignIn("login:"+strings.ToLower(loginModel.Email), 10) || !allowSignIn("login:"+proxiedIP(r), 60) {
+			return int(enum.TOO_MANY_ATTEMPTS), "", nil, nil
+		}
 		userQuery := map[string]interface{}{
 			"email": loginModel.Email,
 		}
@@ -100,18 +125,25 @@ func (u *UserController) Login(w http.ResponseWriter, r *http.Request) (int, str
 				return int(enum.ERROR), "Error while converting map to struct", nil, e
 			} else {
 				if u.MatchPasswords(loginModel.Password, userModel.Password) {
-					log.Println("User Model ", userModel)
 					generatedToken, generateEr := GenerateJWT("")
 					if generateEr != nil {
 						log.Println("Error while generating JWT", generateEr)
 						return int(enum.ERROR), "Error while generating JWT", nil, generateEr
 					} else {
 						u.HandleLoginActivity(userModel, loginModel, r, generatedToken)
+						result := map[string]interface{}{"token": generatedToken}
+						if enum.ParseProjectType(r.Header.Get("project-type")) == signin.Project {
+							if _, err := u.DB.Create(signin.Record(generatedToken, userModel.ID, time.Now()), signin.Collection); err != nil {
+								return int(enum.ERROR), "", nil, err
+							}
+							result["id"] = userModel.ID
+						}
 
 						//hide important info
 						userModel.Password = ""
 						userModel.ID = ""
-						return int(enum.USER_LOGGED_IN), "", map[string]interface{}{"user": userModel, "token": generatedToken}, nil
+						result["user"] = userModel
+						return int(enum.USER_LOGGED_IN), "", result, nil
 					}
 
 				} else {
@@ -268,7 +300,13 @@ func GenerateJWT(issuer string) (string, error) {
 		appName = issuer
 	}
 	jwtKey := os.Getenv("JWT_KEY")
+	// Without this, two logins in the same second would share a token.
+	id := make([]byte, 16)
+	if _, err := rand.Read(id); err != nil {
+		return "", err
+	}
 	claims := jwt.RegisteredClaims{
+		ID:        hex.EncodeToString(id),
 		ExpiresAt: jwt.NewNumericDate(expirationTime),
 		Issuer:    appName,
 		IssuedAt:  jwt.NewNumericDate(time.Now()),
