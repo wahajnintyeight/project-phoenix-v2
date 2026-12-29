@@ -46,6 +46,9 @@ jobs:
         with:
           token: ${{ github.token }}
           filters: |
+            music_service:
+              - 'music-service/**'
+              - '.github/workflows/ci.yml'
             apigateway:
               - 'pkg/service/apigateway/**'
               - '.github/workflows/ci.yml'
@@ -147,6 +150,7 @@ jobs:
 
           if [ "$force_rebuild" = "true" ]; then
              changed+=(
+               "music-service"
                "pkg/service/apigateway"
                "pkg/service/apigateway-grpc"
                "pkg/service/socketservice"
@@ -155,6 +159,7 @@ jobs:
                "pkg/service/scraper-service"
              )
           else
+             [ "${{ steps.changes.outputs.music_service }}" = "true" ] && changed+=("music-service")
              [ "${{ steps.changes.outputs.apigateway }}" = "true" ] && changed+=("pkg/service/apigateway")
              [ "${{ steps.changes.outputs.apigateway_grpc }}" = "true" ] && changed+=("pkg/service/apigateway-grpc")
              [ "${{ steps.changes.outputs.socketservice }}" = "true" ] && changed+=("pkg/service/socketservice")
@@ -206,6 +211,7 @@ jobs:
 
           for path in "${paths[@]}"; do
             case "$(basename "$path")" in
+              music-service)    deploy_targets+=("music-service") ;;
               apigateway)       deploy_targets+=("api-gateway") ;;
               apigateway-grpc)  deploy_targets+=("api-gateway-grpc") ;;
               socketservice)    deploy_targets+=("socket-service") ;;

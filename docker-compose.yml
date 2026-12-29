@@ -1,4 +1,9 @@
 services:
+  music-service:
+    image: ghcr.io/wahajnintyeight/music-service:latest
+    container_name: ppv2-music-service
+    restart: unless-stopped
+
   bgutil:
     image: brainicism/bgutil-ytdlp-pot-provider:latest
     container_name: ppv2-bgutil
