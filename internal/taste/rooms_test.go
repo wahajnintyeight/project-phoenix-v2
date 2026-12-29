@@ -293,6 +293,37 @@ func TestRooms(t *testing.T) {
 		t.Fatal(s)
 	}
 
+	// A handover to someone who blocked another guest puts that guest out in the
+	// same answer, not the next one.
+	fourth := create("fourth")
+	friends("host", host, "fourth", fourth)
+	friends("host", host, "other", other)
+	r = view(call("host", "POST", "/rooms", start{Peer: other, Track: song(1, 0).ID, Nonce: newID()}, 200))
+	path = "/rooms/" + r.ID
+	call("other", "POST", path+"/join", nil, 200)
+	call("host", "POST", path+"/invite", map[string]string{"Peer": fourth}, 200)
+	call("fourth", "POST", path+"/join", nil, 200)
+	call("host", "POST", path+"/leave", nil, 200)
+	r = view(call("other", "GET", path, nil, 200))
+	do("other", command{Command: "add", Track: song(2, 0).ID, Version: r.Version}, 200)
+	call("host", "POST", path+"/join", nil, 200)
+	call("other", "POST", path+"/leave", nil, 200)
+	call("other", "POST", path+"/join", nil, 200)
+	call("fourth", "POST", "/action", action{Peer: other, Kind: "block"}, 200)
+	// The song that guest queued no longer says who queued it.
+	if s := call("fourth", "GET", path, nil, 200); strings.Contains(s, other) || !strings.Contains(s, "Song 2") {
+		t.Fatal("a blocked guest is still named", s)
+	}
+	call("other", "GET", path, nil, 200)
+	now.Add(20_000)
+	call("fourth", "GET", path, nil, 200)
+	call("other", "GET", path, nil, 200)
+	now.Add(11_000)
+	call("other", "GET", path, nil, 404)
+	if r = view(call("fourth", "GET", path, nil, 200)); r.Host != fourth {
+		t.Fatal(r.Host)
+	}
+
 	call("host", "GET", "/music/search?q=creep&type=songs", nil, 200)
 	for _, q := range []string{"q=&type=songs", "q=a&type=videos", "q=a&type=songs&limit=41"} {
 		call("host", "GET", "/music/search?"+q, nil, 400)

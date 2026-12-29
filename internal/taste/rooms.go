@@ -144,22 +144,29 @@ func (a *api) changeRoom(ctx context.Context, me member, id string, f func(*room
 		if x.closed(now) {
 			return nil, mongo.ErrNoDocuments
 		}
-		blocked, err := a.roomBlocks(ctx, &x)
+		version, states := x.Version, x.states(now)
+		save, err := a.unblock(ctx, &x, now)
 		if err != nil {
 			return nil, err
-		}
-		version, states := x.Version, x.states(now)
-		save := false
-		for _, other := range blocked {
-			save = true
-			x.drop(other, now)
 		}
 		if x.member(me.ID) == nil {
 			err = mongo.ErrNoDocuments
 		} else {
 			save = x.touch(me.ID, now) || save
+			host := x.Host
 			x.settle(now)
 			err = f(&x, now)
+			// A new host may have blocked somebody the last one had not.
+			if x.Host != host {
+				dropped, e := a.unblock(ctx, &x, now)
+				if e != nil {
+					return nil, e
+				}
+				save = dropped || save
+				if x.member(me.ID) == nil {
+					err = mongo.ErrNoDocuments
+				}
+			}
 		}
 		// What settling and presence changed is true whether or not the command was.
 		changed := x.Version != version || x.states(now) != states
@@ -197,6 +204,22 @@ func (a *api) saveRoom(ctx context.Context, x *room, now int64) (bool, error) {
 type storedRoom struct {
 	Room    room `bson:",inline"`
 	Expires time.Time
+}
+
+// unblock drops everyone on either side of a block with the host. Dropping can
+// change the host, so it goes on until nobody is left to drop.
+func (a *api) unblock(ctx context.Context, x *room, now int64) (bool, error) {
+	any := false
+	for {
+		blocked, err := a.roomBlocks(ctx, x)
+		if err != nil || len(blocked) == 0 {
+			return any, err
+		}
+		any = true
+		for _, id := range blocked {
+			x.drop(id, now)
+		}
+	}
 }
 
 // roomBlocks lists the members on either side of a block with the host.
@@ -253,9 +276,12 @@ func (a *api) showRoom(ctx context.Context, me member, x *room, now int64, chang
 		}
 	}
 	viewer := public(me.Data)
-	out := &roomView{ID: x.ID, Host: x.Host, Members: []roomPerson{}, Queue: x.Queue, Current: x.Current, Status: x.Status, Position: x.Position, At: x.At, Now: now, Version: x.Version}
-	if out.Queue == nil {
-		out.Queue = []roomEntry{}
+	out := &roomView{ID: x.ID, Host: x.Host, Members: []roomPerson{}, Queue: []roomEntry{}, Current: x.Current, Status: x.Status, Position: x.Position, At: x.At, Now: now, Version: x.Version}
+	for _, e := range x.Queue {
+		if rels[e.By].blocked() {
+			e.By = ""
+		}
+		out.Queue = append(out.Queue, e)
 	}
 	for _, m := range x.Members {
 		p, ok := people[m.ID]
@@ -281,18 +307,14 @@ func (a *api) myRooms(ctx context.Context, me member) ([]*roomView, error) {
 	}
 	for i := range found {
 		x := &found[i]
-		blocked, err := a.roomBlocks(ctx, x)
-		if err != nil {
+		// Shown as it is now. Only opening a room saves anything.
+		x.settle(now)
+		if _, err := a.unblock(ctx, x, now); err != nil {
 			return nil, err
-		}
-		for _, id := range blocked {
-			x.drop(id, now)
 		}
 		if x.member(me.ID) == nil {
 			continue
 		}
-		// Shown as it is now. Only opening a room saves anything.
-		x.settle(now)
 		view, err := a.showRoom(ctx, me, x, now, false)
 		if err != nil {
 			return nil, err
