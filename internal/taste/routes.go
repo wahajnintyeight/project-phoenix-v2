@@ -163,6 +163,9 @@ func (a *api) route(ctx context.Context, u identity, r *http.Request) (any, stri
 	case "GET /people", "GET /connections":
 		out, e := a.list(ctx, m.Data, r)
 		return out, "", e
+	case "GET /chats":
+		out, e := a.chats(ctx, m.Data)
+		return out, "", e
 	case "GET /events", "GET /export":
 		out, e := a.history(ctx, m.ID, q.Get("peer"), q.Get("before"), path == "GET /export")
 		return out, "", e

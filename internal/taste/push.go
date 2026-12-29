@@ -71,7 +71,7 @@ func (a *api) deliver(client *http.Client) bool {
 		}
 	}
 	if title != "" {
-		payload, _ := json.Marshal(map[string]any{"to": token, "title": title, "body": body, "data": map[string]any{"kind": kind, "id": id}, "channelId": "activity"})
+		payload, _ := json.Marshal(map[string]any{"to": token, "title": title, "body": body, "data": map[string]any{"kind": kind, "id": id, "peer": job.Push.Sender}, "channelId": "activity"})
 		req, _ := http.NewRequest("POST", "https://exp.host/--/api/v2/push/send", bytes.NewReader(payload))
 		req.Header.Set("Content-Type", "application/json")
 		if key := os.Getenv("EXPO_ACCESS_TOKEN"); key != "" {
