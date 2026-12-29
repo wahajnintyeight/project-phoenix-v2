@@ -36,7 +36,26 @@ func TestMatching(t *testing.T) {
 	}
 	q := profile{Tags: map[string][]string{"artists": {"a", "A"}, "movies": {"B"}}}
 	score, s := match(p, q, [5]float64{35, 35, 15, 10, 5})
-	if score != 100 || len(s) != 1 {
+	if score != 50 || len(s) != 1 {
+		t.Fatal(score, s)
+	}
+	// A shared artist beats a shared language, which is not taste.
+	w := [5]float64{35, 35, 15, 10, 5}
+	me := profile{Tags: map[string][]string{"artists": {"Mitski", "Arooj Aftab", "Radiohead"}, "languages": {"English"}, "intentions": {"New friends"}}}
+	artist := profile{Tags: map[string][]string{"artists": {"Fairuz", "Arooj Aftab", "Anouar Brahem"}}}
+	language := profile{Tags: map[string][]string{"artists": {"Aldous Harding"}, "languages": {"English"}, "intentions": {"New friends"}}}
+	if score, s = match(me, artist, w); score != 33 || len(s) != 1 {
+		t.Fatal(score, s)
+	}
+	// It also beats a shared genre, even when that is all the other person filled in.
+	me.Tags["genres"] = []string{"Pop"}
+	artist.Tags["genres"] = []string{"Oud"}
+	genre := profile{Tags: map[string][]string{"genres": {"Pop"}}}
+	near, _ := match(me, artist, w)
+	if broad, _ := match(me, genre, w); near != 30 || broad != 13 {
+		t.Fatal(near, broad)
+	}
+	if score, s = match(me, language, w); score != 0 || len(s) != 0 {
 		t.Fatal(score, s)
 	}
 }

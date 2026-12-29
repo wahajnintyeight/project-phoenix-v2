@@ -60,15 +60,21 @@ func public(p profile) profile {
 	delete(p.Tags, "watchlist")
 	return p
 }
+
+// tasteFields count towards a match, the most telling first. Speaking the same
+// language or wanting the same thing from the app is not shared taste.
+var tasteFields = []string{"artists", "songs", "albums", "movies", "shows", "directors", "actors", "genres", "film genres", "curious about"}
+
 func match(a, b profile, weights [5]float64) (int, []string) {
-	var hits, total [5]int
+	var hits, mine, theirs [3]float64
 	shared := []string{}
-	for _, k := range []string{"artists", "songs", "albums", "genres", "movies", "shows", "directors", "actors", "film genres", "curious about", "intentions", "languages"} {
-		x, y := a.Tags[k], b.Tags[k]
-		if len(x) == 0 || len(y) == 0 {
-			continue
+	for _, k := range tasteFields {
+		x, y, i := a.Tags[k], b.Tags[k], fields[k]
+		// Plenty of people like Drama. Far fewer like the same director.
+		worth := 1.0
+		if k == "genres" || k == "film genres" || k == "curious about" {
+			worth = 1.0 / 3
 		}
-		i := fields[k]
 		set := map[string]bool{}
 		for _, v := range x {
 			set[strings.ToLower(strings.TrimSpace(v))] = true
@@ -81,18 +87,19 @@ func match(a, b profile, weights [5]float64) (int, []string) {
 			}
 			seen[s] = true
 			if set[s] {
-				hits[i]++
+				hits[i] += worth
 				shared = append(shared, v)
-			} else {
-				total[i]++
 			}
 		}
-		total[i] += len(set)
+		mine[i] += worth * float64(len(set))
+		theirs[i] += worth * float64(len(seen))
 	}
 	var score, den float64
-	for i, n := range total {
-		if n > 0 {
-			score += weights[i] * float64(hits[i]) / float64(n)
+	for i := range hits {
+		if mine[i] > 0 && theirs[i] > 0 {
+			// A long list does not bury what is shared the way a plain ratio would.
+			// The floor of two stops a nearly empty profile from matching perfectly.
+			score += weights[i] * hits[i] / math.Sqrt(max(mine[i], 2)*max(theirs[i], 2))
 			den += weights[i]
 		}
 	}
