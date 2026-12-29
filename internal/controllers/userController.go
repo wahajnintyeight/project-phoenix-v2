@@ -330,7 +330,8 @@ func (u *UserController) MatchPasswords(password string, hashedPassword string) 
 	return true
 }
 func hashPassword(password string) (string, error) {
-	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(password), 14)
+	// Each step up doubles the wait. 12 is still well above the usual minimum of 10.
+	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(password), 12)
 	if err != nil {
 		log.Println("Error while hashing password", err)
 		return "", err
