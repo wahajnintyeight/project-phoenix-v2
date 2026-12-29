@@ -10,6 +10,7 @@ const (
 	roomMembers  = 10
 	roomQueue    = 200
 	roomNonces   = 100
+	roomMoments  = 200
 )
 
 type roomMember struct {
@@ -21,6 +22,12 @@ type roomMember struct {
 type roomEntry struct {
 	ID, By string
 	Track  music
+}
+
+// roomMoment is something said about one point in a song.
+type roomMoment struct {
+	ID, By, Entry, Body string
+	At                  float64
 }
 type room struct {
 	ID       string `bson:"_id"`
@@ -37,6 +44,9 @@ type room struct {
 	// Last is when anybody was last here.
 	Last   int64
 	Nonces []string
+	// Moments do not count as a change of Version, or remarks would keep getting
+	// in the way of the host.
+	Moments []roomMoment
 }
 type command struct {
 	Command, Nonce, Entry, Track, Album string
@@ -131,6 +141,46 @@ func (r *room) drop(id string, now int64) {
 			r.Queue[i].By = ""
 		}
 	}
+	r.forget(func(m roomMoment) bool { return m.By == id })
+}
+
+// mark pins a remark to a point in a song. Anyone in the room may.
+func (r *room) mark(by, nonce string, m roomMoment) error {
+	if who := r.member(by); who == nil || who.Joined == 0 {
+		return denied
+	}
+	if r.used(by + nonce) {
+		return nil
+	}
+	i := r.index(m.Entry)
+	if i < 0 || !(m.At >= 0) || m.At > 86_400 {
+		return invalid
+	}
+	if length := r.Queue[i].Track.Duration; length > 0 {
+		m.At = min(m.At, length)
+	}
+	m.ID, m.By = newID(), by
+	r.Moments = append(r.Moments, m)
+	r.Moments = r.Moments[max(0, len(r.Moments)-roomMoments):]
+	r.remember(by + nonce)
+	return nil
+}
+func (r *room) forget(gone func(roomMoment) bool) {
+	kept := []roomMoment{}
+	for _, m := range r.Moments {
+		if !gone(m) {
+			kept = append(kept, m)
+		}
+	}
+	r.Moments = kept
+}
+
+// newest tells one state of the remarks from another.
+func (r *room) newest() string {
+	if len(r.Moments) == 0 {
+		return ""
+	}
+	return r.Moments[len(r.Moments)-1].ID
 }
 func (r *room) occupied(now int64) bool {
 	for _, m := range r.Members {
@@ -307,6 +357,7 @@ func (r *room) control(by string, c command, songs []music, i int, now int64) er
 			return invalid
 		}
 		r.Queue = append(r.Queue[:target:target], r.Queue[target+1:]...)
+		r.forget(func(m roomMoment) bool { return m.Entry == c.Entry })
 		switch {
 		case target != i:
 			r.Version++

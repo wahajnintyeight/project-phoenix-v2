@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
@@ -27,6 +28,7 @@ type roomView struct {
 	Position        float64
 	At, Now         int64
 	Version         int64
+	Moments         []roomMoment
 }
 
 func newID() string {
@@ -95,6 +97,24 @@ func (a *api) listen(ctx context.Context, u identity, r *http.Request) (any, err
 		return a.changeRoom(ctx, me, id, func(x *room, now int64) error { x.leave(me.ID, now); return nil })
 	case "POST invite":
 		return a.inviteToRoom(ctx, me, id, r)
+	case "POST moments":
+		var v struct {
+			Entry, Body, Nonce string
+			Position           float64
+		}
+		if !read(r, &v) || !uuid.MatchString(v.Nonce) || !uuid.MatchString(v.Entry) {
+			return nil, invalid
+		}
+		v.Body = strings.Join(strings.Fields(v.Body), " ")
+		if v.Body == "" || utf8.RuneCountInString(v.Body) > 120 {
+			return nil, invalid
+		}
+		if !a.allow("moment:"+u.uid, 40) {
+			return nil, tooManyRequests
+		}
+		return a.changeRoom(ctx, me, id, func(x *room, _ int64) error {
+			return x.mark(me.ID, v.Nonce, roomMoment{Entry: v.Entry, Body: v.Body, At: v.Position})
+		})
 	case "POST commands":
 		var c command
 		if !read(r, &c) || !uuid.MatchString(c.Nonce) || c.Command != "add" && c.Track+c.Album != "" {
@@ -144,7 +164,7 @@ func (a *api) changeRoom(ctx context.Context, me member, id string, f func(*room
 		if x.closed(now) {
 			return nil, mongo.ErrNoDocuments
 		}
-		version, states := x.Version, x.states(now)
+		version, states, newest := x.Version, x.states(now), x.newest()
 		save, err := a.unblock(ctx, &x, now)
 		if err != nil {
 			return nil, err
@@ -169,7 +189,7 @@ func (a *api) changeRoom(ctx context.Context, me member, id string, f func(*room
 			}
 		}
 		// What settling and presence changed is true whether or not the command was.
-		changed := x.Version != version || x.states(now) != states
+		changed := x.Version != version || x.states(now) != states || x.newest() != newest
 		if save || changed {
 			saved, e := a.saveRoom(ctx, &x, now)
 			if e != nil {
@@ -276,12 +296,17 @@ func (a *api) showRoom(ctx context.Context, me member, x *room, now int64, chang
 		}
 	}
 	viewer := public(me.Data)
-	out := &roomView{ID: x.ID, Host: x.Host, Members: []roomPerson{}, Queue: []roomEntry{}, Current: x.Current, Status: x.Status, Position: x.Position, At: x.At, Now: now, Version: x.Version}
+	out := &roomView{ID: x.ID, Host: x.Host, Members: []roomPerson{}, Queue: []roomEntry{}, Current: x.Current, Status: x.Status, Position: x.Position, At: x.At, Now: now, Version: x.Version, Moments: []roomMoment{}}
 	for _, e := range x.Queue {
 		if rels[e.By].blocked() {
 			e.By = ""
 		}
 		out.Queue = append(out.Queue, e)
+	}
+	for _, m := range x.Moments {
+		if !rels[m.By].blocked() {
+			out.Moments = append(out.Moments, m)
+		}
 	}
 	for _, m := range x.Members {
 		p, ok := people[m.ID]

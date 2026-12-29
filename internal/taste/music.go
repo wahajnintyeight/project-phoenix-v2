@@ -19,7 +19,8 @@ import (
 type credit struct{ ID, Name string }
 
 // music is one song, album or artist. A song's ID is its YouTube video ID,
-// which only the official player in the app uses. No audio passes through here.
+// which only the official player in the app uses, or an Audius ID after
+// "audius:". No audio passes through here.
 type music struct {
 	ID, Type, Title string
 	Artists         []credit
@@ -31,6 +32,10 @@ type music struct {
 	Disc, Number    int
 	Playable        bool
 	Version         string
+	// Source is empty for YouTube. Link is where the song lives, which the
+	// licence of Audius asks apps to show. BPM is 0 when unknown.
+	Source, Link string
+	BPM          float64
 }
 type musicPage struct {
 	Items []music
@@ -63,6 +68,7 @@ var videoID = regexp.MustCompile("^[A-Za-z0-9_-]{11}$")
 type musicService struct {
 	base string
 	http *http.Client
+	open *audius
 }
 
 func newMusicService() *musicService {
@@ -70,7 +76,7 @@ func newMusicService() *musicService {
 	if base == "" {
 		base = "http://music-service:8890"
 	}
-	return &musicService{strings.TrimRight(base, "/"), &http.Client{Timeout: 11 * time.Second}}
+	return &musicService{strings.TrimRight(base, "/"), &http.Client{Timeout: 11 * time.Second}, newAudius()}
 }
 func (s *musicService) get(ctx context.Context, path string, out any) error {
 	r, err := http.NewRequestWithContext(ctx, http.MethodGet, s.base+path, nil)
@@ -97,6 +103,9 @@ func (s *musicService) get(ctx context.Context, path string, out any) error {
 	return nil
 }
 func (s *musicService) search(ctx context.Context, q, kind string, limit int) (musicPage, error) {
+	if kind == "indie" {
+		return s.open.search(ctx, q, limit)
+	}
 	out := musicPage{}
 	err := s.get(ctx, "/search?"+url.Values{"q": {q}, "type": {kind}, "limit": {strconv.Itoa(limit)}}.Encode(), &out)
 	out.Items = listed(out.Items)
@@ -115,6 +124,9 @@ func (s *musicService) artist(ctx context.Context, id string) (musicArtist, erro
 	return out, err
 }
 func (s *musicService) track(ctx context.Context, id string) (music, error) {
+	if audiusID.MatchString(id) {
+		return s.open.track(ctx, id)
+	}
 	out := music{}
 	err := s.get(ctx, "/tracks/"+id, &out)
 	return out, err
@@ -147,7 +159,7 @@ func (a *api) browse(ctx context.Context, u identity, r *http.Request) (any, err
 				return nil, invalid
 			}
 		}
-		if text == "" || utf8.RuneCountInString(text) > 100 || kind != "songs" && kind != "albums" && kind != "artists" {
+		if text == "" && kind != "indie" || utf8.RuneCountInString(text) > 100 || kind != "songs" && kind != "albums" && kind != "artists" && kind != "indie" {
 			return nil, invalid
 		}
 		return a.music.search(ctx, text, kind, limit)
@@ -170,7 +182,7 @@ func (a *api) pick(ctx context.Context, track, album string) ([]music, error) {
 	found := []music{}
 	switch {
 	case track != "":
-		if !videoID.MatchString(track) {
+		if !playableID(track) {
 			return nil, invalid
 		}
 		m, err := a.music.track(ctx, track)
@@ -192,7 +204,7 @@ func (a *api) pick(ctx context.Context, track, album string) ([]music, error) {
 	}
 	out := []music{}
 	for _, m := range found {
-		if m.Playable && videoID.MatchString(m.ID) {
+		if m.Playable && playableID(m.ID) {
 			out = append(out, m)
 		}
 	}

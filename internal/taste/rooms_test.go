@@ -250,6 +250,26 @@ func TestRooms(t *testing.T) {
 		t.Fatal(x.Current, y.Current, x.At, y.At)
 	}
 
+	// A remark is pinned to its second for everyone, once, and never gets in the
+	// way of the host.
+	remark := map[string]any{"Entry": x.Current, "Position": 3.5, "Body": " ooh  the bass ", "Nonce": newID()}
+	call("guest", "POST", path+"/moments", remark, 200)
+	call("guest", "POST", path+"/moments", remark, 200)
+	r = view(call("host", "GET", path, nil, 200))
+	if len(r.Moments) != 1 || r.Moments[0].Body != "ooh the bass" || r.Moments[0].At != 3.5 || r.Moments[0].By != guest || r.Version != x.Version {
+		t.Fatal(r.Moments, r.Version, x.Version)
+	}
+	call("other", "POST", path+"/moments", remark, 404)
+	call("third", "POST", path+"/moments", remark, 404)
+	for _, bad := range []map[string]any{
+		{"Entry": x.Current, "Position": 1, "Body": " ", "Nonce": newID()},
+		{"Entry": x.Current, "Position": 1, "Body": strings.Repeat("a", 121), "Nonce": newID()},
+		{"Entry": x.Current, "Position": -1, "Body": "a", "Nonce": newID()},
+		{"Entry": newID(), "Position": 1, "Body": "a", "Nonce": newID()},
+	} {
+		call("guest", "POST", path+"/moments", bad, 400)
+	}
+
 	call("guest", "POST", path+"/invite", map[string]string{"Peer": other}, 403)
 	call("host", "POST", path+"/invite", map[string]string{"Peer": other}, 403)
 	call("host", "POST", path+"/invite", map[string]string{"Peer": third}, 200)
@@ -263,6 +283,9 @@ func TestRooms(t *testing.T) {
 	call("guest", "POST", "/action", action{Peer: third, Kind: "block"}, 200)
 	if r = view(call("third", "GET", path, nil, 200)); len(r.Members) != 2 {
 		t.Fatal("blocked guest shown", len(r.Members))
+	}
+	if len(r.Moments) != 0 {
+		t.Fatal("a blocked guest's remark is shown")
 	}
 	// Blocking the host ends it for that guest at once.
 	call("third", "POST", "/action", action{Peer: host, Kind: "block"}, 200)
@@ -333,4 +356,52 @@ func TestRooms(t *testing.T) {
 	}
 	call("host", "GET", "/music/albums/none", nil, 404)
 	call("host", "GET", "/music/albums/a%2Fb", nil, 400)
+}
+
+func TestAudius(t *testing.T) {
+	asked := ""
+	body := ""
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked = r.URL.Path + "?" + r.URL.Query().Get("query")
+		if strings.HasSuffix(r.URL.Path, "/none") {
+			w.WriteHeader(400)
+			return
+		}
+		w.Write([]byte(body))
+	}))
+	defer server.Close()
+	s := &musicService{open: &audius{server.URL, server.Client()}}
+	good := `{"id":"NkQx","title":"Glow","duration":165,"bpm":87.5,"license":null,"permalink":"/ellerie/glow","is_streamable":true,"release_date":"2026-11-27T21:06:10Z","artwork":{"480x480":"https://a/480.jpg","mirrors":["x"]},"user":{"id":"u1","name":"ellerie"}}`
+	bad := []string{}
+	for _, change := range []string{`"is_stream_gated":true`, `"is_unlisted":true`, `"is_delete":true`, `"allowed_api_keys":["k"]`, `"license":"All rights reserved"`, `"license":"Attribution-NonCommercial"`, `"is_streamable":false`, `"duration":0`} {
+		bad = append(bad, strings.TrimSuffix(good, "}")+","+change+"}")
+	}
+	body = `{"data":[` + strings.Join(append(bad, good), ",") + `]}`
+	page, err := s.search(context.Background(), "glow", "indie", 20)
+	if err != nil || len(page.Items) != 1 || asked != "/tracks/search?glow" {
+		t.Fatal(page, err, asked)
+	}
+	m := page.Items[0]
+	if m.ID != "audius:NkQx" || m.Source != "audius" || m.Link != "https://audius.co/ellerie/glow" || m.Artwork != "https://a/480.jpg" || m.BPM != 87.5 || m.Year != "2026" || m.Artists[0].Name != "ellerie" || !m.Playable {
+		t.Fatal(m)
+	}
+	if _, err = s.search(context.Background(), "", "indie", 5); err != nil || asked != "/tracks/trending?" {
+		t.Fatal(err, asked)
+	}
+	body = `{"data":` + good + `}`
+	if m, err = s.track(context.Background(), "audius:NkQx"); err != nil || m.Title != "Glow" || asked != "/tracks/NkQx?" {
+		t.Fatal(m, err, asked)
+	}
+	body = `{"data":` + bad[0] + `}`
+	if _, err = s.track(context.Background(), "audius:NkQx"); err != invalid {
+		t.Fatal("a song kept to supporters must not play", err)
+	}
+	if _, err = s.track(context.Background(), "audius:none"); err != mongo.ErrNoDocuments {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]bool{"audius:NkQx": true, "video000001": true, "audius:../x": false, "audius:": false, "NkQx": false} {
+		if playableID(id) != want {
+			t.Fatal(id)
+		}
+	}
 }
