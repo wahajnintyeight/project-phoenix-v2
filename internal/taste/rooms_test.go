@@ -308,6 +308,7 @@ func TestRooms(t *testing.T) {
 	do("other", command{Command: "add", Track: song(2, 0).ID, Version: r.Version}, 200)
 	call("host", "POST", path+"/join", nil, 200)
 	call("other", "POST", path+"/leave", nil, 200)
+	now.Add(1)
 	call("other", "POST", path+"/join", nil, 200)
 	call("fourth", "POST", "/action", action{Peer: other, Kind: "block"}, 200)
 	// The song that guest queued no longer says who queued it.
