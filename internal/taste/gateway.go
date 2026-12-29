@@ -30,6 +30,8 @@ type api struct {
 	db        *mongo.Database
 	spotify   *spotifyClient
 	photos    photoStore
+	music     catalogue
+	clock     func() int64
 	verify    func(context.Context, string) (identity, error)
 	weights   [5]float64
 	mu        sync.Mutex
@@ -70,7 +72,7 @@ func Mount(next http.Handler, prefix string) http.Handler {
 		w.Header().Set("X-Social-API", "1")
 		w.Header().Set("X-Social-Storage", "mongo")
 		w.Header().Set("X-Social-Photos", photos)
-		w.Header().Set("X-Social-Features", "profile-photos, profile-widgets, photo-captions, blind-swap")
+		w.Header().Set("X-Social-Features", "profile-photos, profile-widgets, photo-captions, blind-swap, listening-rooms")
 		if h == nil {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
@@ -103,7 +105,7 @@ func newAPI(dsn string) (*api, error) {
 		return nil, e
 	}
 	database := pool.Client.Database(os.Getenv("MONGO_DB_NAME"))
-	a := &api{db: database, spotify: newSpotifyClient(), weights: [5]float64{35, 35, 15, 10, 5}}
+	a := &api{db: database, spotify: newSpotifyClient(), music: newMusicService(), weights: [5]float64{35, 35, 15, 10, 5}}
 	if store, _, e := aws.NewS3ServiceFromEnv(); e == nil {
 		a.photos = store
 	} else {
@@ -160,7 +162,11 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(401)
 		return
 	}
-	if !a.allow(user.uid, 150) {
+	key, most := user.uid, 150
+	if roomPoll(r) {
+		key, most = "poll:"+user.uid, 60
+	}
+	if !a.allow(key, most) {
 		w.WriteHeader(429)
 		return
 	}
@@ -179,7 +185,9 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	var result any
 	var peer string
-	if r.Method == "GET" || r.URL.Path == "/spotify" {
+	if listening(r.URL.Path) {
+		result, e = a.listen(ctx, user, r)
+	} else if r.Method == "GET" || r.URL.Path == "/spotify" {
 		result, peer, e = a.route(ctx, user, r)
 	} else {
 		data, err := io.ReadAll(r.Body)

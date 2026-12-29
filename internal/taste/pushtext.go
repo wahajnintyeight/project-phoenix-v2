@@ -75,6 +75,11 @@ func (a *api) pushText(ctx context.Context, job pushJob) (title, body string, er
 	switch e.Kind {
 	case "message":
 		body = preview(e.Body)
+	case "listen":
+		body = "Wants to listen to music with you."
+		if e.Body != "" {
+			body = "Wants to listen to " + preview(e.Body) + " with you."
+		}
 	case "invite":
 		body = "Invited you to a " + e.Body + " session."
 	case "join":
