@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -96,5 +97,50 @@ func TestWaits(t *testing.T) {
 	v := roomView{Status: "playing", Current: "x", Queue: []roomEntry{{ID: "x", Track: music{Duration: 10}}}, Position: 7, Now: 2000}
 	if h := v.hold(); h != 1050*time.Millisecond {
 		t.Fatal(h)
+	}
+}
+
+// Three invitations tapped one after the other all arrive.
+func TestInvitesTogether(t *testing.T) {
+	a := &api{db: testDatabase(t), music: &testCatalogue{}, verify: func(_ context.Context, s string) (identity, error) { return identity{s, true}, nil }}
+	call := func(u, m, path string, v, out any) int {
+		b, _ := json.Marshal(v)
+		r := httptest.NewRequest(m, path, strings.NewReader(string(b)))
+		r.Header.Set("Authorization", "Bearer "+u)
+		w := httptest.NewRecorder()
+		a.ServeHTTP(w, r)
+		if out != nil {
+			json.Unmarshal(w.Body.Bytes(), out)
+		}
+		return w.Code
+	}
+	ids := map[string]string{}
+	for _, u := range []string{"host", "one", "two", "three", "four", "five"} {
+		var p profile
+		call(u, "PUT", "/me", profile{Name: u, Handle: u, DOB: "1998-01-01", Visible: true}, &p)
+		ids[u] = p.ID
+		if u != "host" {
+			call(u, "POST", "/action", action{Peer: ids["host"], Kind: "connect"}, nil)
+			call("host", "POST", "/action", action{Peer: p.ID, Kind: "connect"}, nil)
+		}
+	}
+	var r roomView
+	call("host", "POST", "/rooms", map[string]string{"Peer": ids["one"], "Track": song(1, 0).ID, "Nonce": newID()}, &r)
+	var wait sync.WaitGroup
+	for _, u := range []string{"two", "three", "four", "five"} {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			began := time.Now()
+			code := call("host", "POST", "/rooms/"+r.ID+"/invite", map[string]string{"Peer": ids[u]}, nil)
+			t.Log(u, code, time.Since(began))
+			if code != 200 {
+				t.Error(u, code)
+			}
+		}()
+	}
+	wait.Wait()
+	if call("host", "GET", "/rooms/"+r.ID, nil, &r); len(r.Members) != 6 {
+		t.Fatal(r.Members)
 	}
 }

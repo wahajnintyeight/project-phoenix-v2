@@ -514,15 +514,12 @@ func (a *api) inviteToRoom(ctx context.Context, me member, id string, r *http.Re
 // returns whom to signal. Run it in a transaction: like act, it touches both
 // profiles so a block or a deleted account at the same moment wins.
 func (a *api) tellListen(ctx context.Context, from, to, id, title, nonce string) (string, error) {
-	first, second := min(from, to), max(from, to)
-	for _, key := range []string{first, second} {
-		done, err := a.c("profiles").UpdateOne(ctx, filter{"_id": key}, filter{"$inc": filter{"revision": 1}})
-		if err != nil {
-			return "", err
-		}
-		if done.MatchedCount == 0 {
-			return "", mongo.ErrNoDocuments
-		}
+	done, err := a.c("profiles").UpdateMany(ctx, filter{"_id": filter{"$in": []string{from, to}}}, filter{"$inc": filter{"revision": 1}})
+	if err != nil {
+		return "", err
+	}
+	if done.MatchedCount != 2 {
+		return "", mongo.ErrNoDocuments
 	}
 	rels, err := a.relations(ctx, from, to)
 	if err != nil {
