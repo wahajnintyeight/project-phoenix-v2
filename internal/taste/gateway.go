@@ -38,6 +38,8 @@ type api struct {
 	weights           [5]float64
 	mu                sync.Mutex
 	listeners         map[string]map[chan bool]bool
+	signals           map[string]int64
+	watchers          map[string]map[held]bool
 	counts            map[string]int
 	minute            int64
 	indexMu           sync.Mutex
@@ -166,7 +168,11 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(401)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+	arrived, limited := time.Now(), 12*time.Second
+	if roomPoll(r) {
+		limited += roomHold
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), limited)
 	defer cancel()
 	user, e := a.verify(ctx, token)
 	if e != nil {
@@ -190,7 +196,9 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	key, most := user.uid, 150
 	if roomPoll(r) {
-		key, most = "poll:"+user.uid, 60
+		key, most = "poll:"+user.uid, 150
+	} else if r.URL.Path == "/changes" {
+		key, most = "changes:"+user.uid, 150
 	}
 	if !a.allow(key, most) {
 		w.WriteHeader(429)
@@ -206,6 +214,11 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/live" && r.Method == "GET" {
 		a.live(w, r, user.uid, token)
+		return
+	}
+	if r.URL.Path == "/changes" && r.Method == "GET" {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(a.changes(r, user.uid))
 		return
 	}
 	limit := int64(32768)
@@ -291,6 +304,9 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			a.signal(peer)
 		}
 	}
+	if v, ok := result.(*roomView); ok && v != nil {
+		v.Now, v.Held = a.millis(), time.Since(arrived).Milliseconds()
+	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(result)
 }
@@ -302,6 +318,10 @@ func read(r *http.Request, v any) bool {
 func (a *api) signal(uid string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.signals == nil {
+		a.signals = map[string]int64{}
+	}
+	a.signals[uid]++
 	for ch := range a.listeners[uid] {
 		select {
 		case ch <- true:
@@ -315,24 +335,8 @@ func (a *api) live(w http.ResponseWriter, r *http.Request, uid, token string) {
 		return
 	}
 	defer c.Close()
-	ch := make(chan bool, 1)
-	a.mu.Lock()
-	if a.listeners == nil {
-		a.listeners = map[string]map[chan bool]bool{}
-	}
-	if a.listeners[uid] == nil {
-		a.listeners[uid] = map[chan bool]bool{}
-	}
-	a.listeners[uid][ch] = true
-	a.mu.Unlock()
-	defer func() {
-		a.mu.Lock()
-		delete(a.listeners[uid], ch)
-		if len(a.listeners[uid]) == 0 {
-			delete(a.listeners, uid)
-		}
-		a.mu.Unlock()
-	}()
+	ch, stop := a.listener(uid)
+	defer stop()
 	done := make(chan bool)
 	go func() {
 		defer close(done)

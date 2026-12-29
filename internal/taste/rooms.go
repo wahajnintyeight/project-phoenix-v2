@@ -29,6 +29,11 @@ type roomView struct {
 	At, Now         int64
 	Version         int64
 	Moments         []roomMoment
+	// Tag goes back with the next question, which waits until it is out of date.
+	Tag string
+	// Held is how long the server took over this reply, so a phone can tell that
+	// from the time spent on the way. Now is when it left.
+	Held int64
 }
 
 func newID() string {
@@ -67,16 +72,24 @@ func (a *api) listen(ctx context.Context, u identity, r *http.Request) (any, err
 		return a.browse(ctx, u, r)
 	}
 	if roomPoll(r) {
-		return a.pollRoom(ctx, u.uid, strings.TrimPrefix(r.URL.Path, "/rooms/"))
-	}
-	var me member
-	if err := a.c("profiles").FindOne(ctx, filter{"uid": u.uid}).Decode(&me); err != nil {
-		return nil, err
+		return a.waitRoom(ctx, u.uid, strings.TrimPrefix(r.URL.Path, "/rooms/"), r.URL.Query().Get("seen"))
 	}
 	if r.Method == http.MethodPost {
 		if err := a.prepare(ctx); err != nil {
 			return nil, err
 		}
+	}
+	id, verb, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/rooms/"), "/")
+	var me member
+	var first *room
+	var err error
+	if r.URL.Path != "/rooms" && uuid.MatchString(id) {
+		me, first, err = a.loadRoom(ctx, u.uid, id)
+	} else {
+		err = a.c("profiles").FindOne(ctx, filter{"uid": u.uid}).Decode(&me)
+	}
+	if err != nil {
+		return nil, err
 	}
 	if r.URL.Path == "/rooms" {
 		switch r.Method {
@@ -87,17 +100,16 @@ func (a *api) listen(ctx context.Context, u identity, r *http.Request) (any, err
 		}
 		return nil, invalid
 	}
-	id, verb, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/rooms/"), "/")
 	if !uuid.MatchString(id) {
 		return nil, invalid
 	}
 	switch r.Method + " " + verb {
 	case "GET ":
-		return a.changeRoom(ctx, me, id, func(*room, int64) error { return nil })
+		return a.changeLoadedRoom(ctx, me, id, first, func(*room, int64) error { return nil })
 	case "POST join":
-		return a.changeRoom(ctx, me, id, func(x *room, now int64) error { x.join(me.ID, now); x.settle(now); return nil })
+		return a.changeLoadedRoom(ctx, me, id, first, func(x *room, now int64) error { x.join(me.ID, now); x.settle(now); return nil })
 	case "POST leave":
-		return a.changeRoom(ctx, me, id, func(x *room, now int64) error { x.leave(me.ID, now); return nil })
+		return a.changeLoadedRoom(ctx, me, id, first, func(x *room, now int64) error { x.leave(me.ID, now); return nil })
 	case "POST invite":
 		return a.inviteToRoom(ctx, me, id, r)
 	case "POST moments":
@@ -115,7 +127,7 @@ func (a *api) listen(ctx context.Context, u identity, r *http.Request) (any, err
 		if !a.allow("moment:"+u.uid, 40) {
 			return nil, tooManyRequests
 		}
-		return a.changeRoom(ctx, me, id, func(x *room, _ int64) error {
+		return a.changeLoadedRoom(ctx, me, id, first, func(x *room, _ int64) error {
 			return x.mark(me.ID, v.Nonce, roomMoment{Entry: v.Entry, Body: v.Body, At: v.Position})
 		})
 	case "POST commands":
@@ -126,10 +138,9 @@ func (a *api) listen(ctx context.Context, u identity, r *http.Request) (any, err
 		var songs []music
 		if c.Command == "add" {
 			// Look first, so a refused command costs no catalogue lookup.
-			var x room
-			if err := a.c("rooms").FindOne(ctx, filter{"_id": id, "members.id": me.ID}).Decode(&x); err != nil {
-				return nil, err
-			}
+			x := first
+			// The lookup is slow, so the room is read again after it.
+			first = nil
 			if !x.used(me.ID + c.Nonce) {
 				if x.Host != me.ID {
 					return nil, denied
@@ -140,7 +151,7 @@ func (a *api) listen(ctx context.Context, u identity, r *http.Request) (any, err
 				}
 			}
 		}
-		return a.changeRoom(ctx, me, id, func(x *room, now int64) error { return x.apply(me.ID, c, songs, now) })
+		return a.changeLoadedRoom(ctx, me, id, first, func(x *room, now int64) error { return x.apply(me.ID, c, songs, now) })
 	}
 	return nil, invalid
 }
@@ -207,6 +218,10 @@ func (a *api) changeLoadedRoom(ctx context.Context, me member, id string, first 
 			}
 			if !saved {
 				continue
+			}
+			// Not before a transaction is through.
+			if changed && mongo.SessionFromContext(ctx) == nil {
+				a.tellRoom(id, &x)
 			}
 		}
 		if err != nil {
@@ -334,7 +349,7 @@ func (a *api) showRoom(ctx context.Context, me member, x *room, now int64, chang
 		}
 	}
 	viewer := public(me.Data)
-	out := &roomView{ID: x.ID, Host: x.Host, Members: []roomPerson{}, Queue: []roomEntry{}, Current: x.Current, Status: x.Status, Position: x.Position, At: x.At, Now: now, Version: x.Version, Moments: []roomMoment{}}
+	out := &roomView{ID: x.ID, Host: x.Host, Members: []roomPerson{}, Queue: []roomEntry{}, Current: x.Current, Status: x.Status, Position: x.Position, At: x.At, Now: now, Version: x.Version, Moments: []roomMoment{}, Tag: x.tag(now)}
 	for _, e := range x.Queue {
 		if rels[e.By].blocked() {
 			e.By = ""
@@ -490,6 +505,7 @@ func (a *api) inviteToRoom(ctx context.Context, me member, id string, r *http.Re
 	}
 	if uid != "" {
 		a.signal(uid)
+		a.tellRoom(id, nil)
 	}
 	return out, nil
 }

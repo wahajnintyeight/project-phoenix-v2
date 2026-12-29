@@ -7,8 +7,16 @@ import (
 	"go.mongodb.org/mongo-driver/mongo"
 )
 
-// Start from the authenticated profile and read the one room by primary key.
 func (a *api) pollRoom(ctx context.Context, uid, id string) (*roomView, error) {
+	me, x, err := a.loadRoom(ctx, uid, id)
+	if err != nil {
+		return nil, err
+	}
+	return a.changeLoadedRoom(ctx, me, id, x, func(*room, int64) error { return nil })
+}
+
+// loadRoom reads a member and one of their rooms in a single trip.
+func (a *api) loadRoom(ctx context.Context, uid, id string) (member, *room, error) {
 	rows, err := a.c("profiles").Aggregate(ctx, []filter{
 		{"$match": filter{"uid": uid}},
 		{"$lookup": filter{
@@ -18,23 +26,23 @@ func (a *api) pollRoom(ctx context.Context, uid, id string) (*roomView, error) {
 		}},
 	})
 	if err != nil {
-		return nil, err
+		return member{}, nil, err
 	}
 	var found []struct {
 		Member member `bson:",inline"`
 		Rooms  []room
 	}
 	if err := rows.All(ctx, &found); err != nil {
-		return nil, err
+		return member{}, nil, err
 	}
 	if len(found) == 0 || len(found[0].Rooms) == 0 {
-		return nil, mongo.ErrNoDocuments
+		return member{}, nil, mongo.ErrNoDocuments
 	}
 	me, x := found[0].Member, &found[0].Rooms[0]
 	if x.member(me.ID) == nil {
-		return nil, mongo.ErrNoDocuments
+		return member{}, nil, mongo.ErrNoDocuments
 	}
-	return a.changeLoadedRoom(ctx, me, id, x, func(*room, int64) error { return nil })
+	return me, x, nil
 }
 
 // A Mongo session can only be used by one goroutine at a time.

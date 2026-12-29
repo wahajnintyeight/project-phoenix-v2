@@ -81,7 +81,7 @@ func TestHotRequestDatabaseRounds(t *testing.T) {
 	}
 	path := "/rooms/" + x.ID
 	run("steady poll", "GET", path, "", 4)
-	run("play", "POST", path+"/commands", `{"Command":"play","Version":1,"Nonce":"`+newID()+`"}`, 6)
+	run("play", "POST", path+"/commands", `{"Command":"play","Version":1,"Nonce":"`+newID()+`"}`, 5)
 	run("inbox with unread messages", "GET", "/chats", "", 7)
 	run("history with two replies", "GET", "/events?peer="+guest, "", 4)
 	run("people", "GET", "/people", "", 3)
