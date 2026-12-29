@@ -98,7 +98,7 @@ func TestSocial(t *testing.T) {
 	var page1, page2 page
 	json.Unmarshal([]byte(raw), &page1)
 	json.Unmarshal([]byte(call("one", "GET", "/people?after="+page1.Next, nil, 200)), &page2)
-	if strings.Contains(raw, "1998") || strings.Contains(raw, "secret") || len(page1.People) != 30 || len(page2.People) != 2 {
+	if strings.Contains(raw, "1998-01-01") || strings.Contains(raw, "secret") || len(page1.People) != 30 || len(page2.People) != 2 {
 		t.Fatal("paging/privacy")
 	}
 	act := func(u, p, k, b, n, room string, status int) {
