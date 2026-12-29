@@ -62,8 +62,11 @@ func TestSearchRequestsAndUnblock(t *testing.T) {
 	list("tala", "/requests", "")
 	act("ari", tala.ID, "connect", 200)
 	list("ari", "/requests", "moe:incoming")
+	// Friends can still be found by name.
+	search("tala", "tala:friends")
 
 	act("ari", tala.ID, "block", 200)
+	search("tala", "")
 	if raw := list("ari", "/blocked", "tala:blocked"); strings.Contains(raw, "private bio") || strings.Contains(raw, "Noir") {
 		t.Fatal("blocked profile shows too much", raw)
 	}
@@ -76,4 +79,7 @@ func TestSearchRequestsAndUnblock(t *testing.T) {
 	search("tala", "tala:new")
 	act("ari", moe.ID, "unblock", 200)
 	list("ari", "/requests", "moe:incoming")
+	// So can people already passed, whose request is gone.
+	act("ari", moe.ID, "pass", 200)
+	search("moe", "moe:new")
 }

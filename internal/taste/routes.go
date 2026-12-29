@@ -240,11 +240,13 @@ func (a *api) list(ctx context.Context, me profile, r *http.Request) (page, erro
 	if err != nil {
 		return out, err
 	}
+	text := strings.TrimSpace(q.Get("q"))
 	exclude := []string{me.ID}
 	contacts := []string{}
 	friends := []string{}
 	for id, v := range rels {
-		if v.blocked() || v.out != "" {
+		// A search also finds friends and people already asked or passed.
+		if v.blocked() || text == "" && v.out != "" {
 			exclude = append(exclude, id)
 		}
 		if !v.blocked() && (v.out == "connect" || v.in == "connect") {
@@ -261,7 +263,7 @@ func (a *api) list(ctx context.Context, me profile, r *http.Request) (page, erro
 		if country := q.Get("country"); country != "" {
 			f["country"] = strings.ToLower(country)
 		}
-		if text := strings.TrimSpace(q.Get("q")); text != "" {
+		if text != "" {
 			if utf8.RuneCountInString(text) > 80 {
 				return out, invalid
 			}
