@@ -38,3 +38,16 @@ type ClipBoardRoomDeviceInfo struct {
 	SlugifiedDeviceName string `json:"slugifiedDeviceName"`
 	DeviceName string `json:"deviceName"`
 }
+
+// ChatRoomJoin authenticates a private conversation without placing a token in a URL.
+type ChatRoomJoin struct {
+	Token string `json:"token"`
+	Peer  string `json:"peer"`
+}
+type ChatTyping struct {
+	Typing bool `json:"typing"`
+}
+type ChatChange struct {
+	First  string `json:"first"`
+	Second string `json:"second"`
+}

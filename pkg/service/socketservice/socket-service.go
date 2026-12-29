@@ -41,8 +41,13 @@ type SocketService struct {
 	serviceConfig      internal.ServiceConfig
 	subscribedServices []internal.SubscribedServices
 	brokerObj          microBroker.Broker
-	socketObj          *websocket.Conn
 	webcamBridge       *webcam.Bridge
+	chatInit           sync.Once
+	chatAuth           chatAuthorizer
+	chatVerify         chatTokenVerifier
+	chatLookup         chatRelationLookup
+	chatMu             sync.Mutex
+	chats              map[*websocket.Conn]*chatSession
 }
 
 // Room struct to manage clients
@@ -62,6 +67,7 @@ const (
 )
 
 var rooms = make(map[string]*Room)
+var roomsMu sync.RWMutex
 var upgrader = websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
 
 var socketOnce sync.Once
@@ -147,7 +153,7 @@ func (ss *SocketService) HandleTripStart(p microBroker.Event) error {
 		log.Println("Error occurred while unmarshalling the data", err)
 	}
 	log.Println("Data Received: ", data)
-	ss.Broadcast(getSocketRoom(data["userId"].(string), data["tripId"].(string)), map[string]interface{}{"action": "trip-started", "data": "Trip Started"}, ss.socketObj)
+	ss.Broadcast(getSocketRoom(data["userId"].(string), data["tripId"].(string)), map[string]interface{}{"action": "trip-started", "data": "Trip Started"}, nil)
 	return nil
 }
 
@@ -158,34 +164,33 @@ func (ss *SocketService) HandleTripEnded(p microBroker.Event) error {
 		log.Println("Error occurred while unmarshalling the data", err)
 	}
 	log.Println("Data Received: ", data)
-	ss.Broadcast(getSocketRoom(data["userId"].(string), data["tripId"].(string)), map[string]interface{}{"action": "trip-ended", "data": "Trip Stopped"}, ss.socketObj)
+	ss.Broadcast(getSocketRoom(data["userId"].(string), data["tripId"].(string)), map[string]interface{}{"action": "trip-ended", "data": "Trip Stopped"}, nil)
 	return nil
 }
 
 func (ss *SocketService) HandleConnections(w http.ResponseWriter, r *http.Request) {
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
-		log.Fatal("Upgrade:", err)
+		log.Println("Upgrade:", err)
 		return
 	}
 
 	log.Println(conn.LocalAddr(), conn.RemoteAddr(), conn.LocalAddr().String())
-	ss.socketObj = conn
 
 	defer func() {
 		// Clean up connection
+		ss.leaveChat(conn)
 		// NOTE: RemoveClient takes room.mu itself, so we must not hold it here
 		// (sync.Mutex is not reentrant -- doing so deadlocks every later join).
-		for roomID, room := range rooms {
-			room.mu.Lock()
-			_, exists := room.clients[conn]
-			room.mu.Unlock()
-			if exists {
-				ss.RemoveClient(roomID, conn)
-				log.Printf("Cleaned up client from room %s on connection close", roomID)
-			}
+		roomsMu.RLock()
+		ids := make([]string, 0, len(rooms))
+		for roomID := range rooms {
+			ids = append(ids, roomID)
 		}
-		writeLocks.Delete(conn)
+		roomsMu.RUnlock()
+		for _, roomID := range ids {
+			ss.RemoveClient(roomID, conn)
+		}
 		conn.Close()
 	}()
 
@@ -206,10 +211,12 @@ func (ss *SocketService) HandleConnections(w http.ResponseWriter, r *http.Reques
 			break
 		}
 
-		// log.Println("JSON READ:", msg)
-		log.Println("[DEBUG] Message Received from client: ", msg)
 		if action, ok := msg["action"]; ok {
 			switch action {
+			case string(enum.JoinChatRoom):
+				ss.chatJoin(conn, msg)
+			case string(enum.ChatTyping):
+				ss.chatTyping(conn, msg)
 			case "identifyUser":
 				log.Println("Identify User Event")
 				ss.handleIdentifyUser(conn, msg)
@@ -218,10 +225,10 @@ func (ss *SocketService) HandleConnections(w http.ResponseWriter, r *http.Reques
 			case "connected":
 				log.Println("Connected to the server | connected")
 			case "disconnect":
-				log.Println("Disconnected from the server", msg)
+				log.Println("Disconnected from the server")
 				ss.handleDisconnect(conn, msg)
 			case "notice":
-				log.Println("Notice Event", msg)
+				log.Println("Notice Event")
 			case "locationUpdate":
 				log.Println("Location Update Event Received")
 				ss.handleLocationUpdate(conn, msg)
@@ -238,7 +245,7 @@ func (ss *SocketService) HandleConnections(w http.ResponseWriter, r *http.Reques
 				log.Println("Webcam Control Event Received")
 				ss.handleWebcamControl(conn, msg)
 			default:
-				log.Println("No Action Found", action)
+				log.Println("No Action Found")
 			}
 		}
 	}
@@ -254,13 +261,13 @@ func (ss *SocketService) handleDisconnect(conn *websocket.Conn, msg map[string]i
 	if data, ok := dat["data"].(map[string]interface{}); ok {
 		if roomID, exists := data["roomId"].(string); exists {
 			log.Printf("Client disconnecting from room %s", roomID)
-			
+
 			// Check if this is a clipboard room - we need to translate the roomId
 			if code, hasCode := data["code"].(string); hasCode {
 				// Check if it's anonymous or not
 				isAnonymous, _ := data["isAnonymous"].(bool)
 				userId, _ := data["userId"].(string)
-				
+
 				if isAnonymous {
 					roomID = getAnonymousClipBoardRoom(code)
 				} else {
@@ -297,15 +304,6 @@ func (ss *SocketService) handleDisconnect(conn *websocket.Conn, msg map[string]i
 			// Finally close the connection
 			conn.Close()
 
-			// Cleanup empty room
-			if room, exists := rooms[roomID]; exists {
-				room.mu.Lock()
-				if len(room.clients) == 0 {
-					delete(rooms, roomID)
-					log.Printf("Room %s removed as it has no clients", roomID)
-				}
-				room.mu.Unlock()
-			}
 		}
 	}
 }
@@ -313,7 +311,6 @@ func (ss *SocketService) handleDisconnect(conn *websocket.Conn, msg map[string]i
 func (ss *SocketService) handleIdentifyUser(conn *websocket.Conn, msg map[string]interface{}) {
 	dat, e := helper.StructToMap(msg)
 	identifyUser := &model.IdentifyUser{}
-	log.Println("Data:", dat)
 
 	if e != nil {
 		log.Println(e)
@@ -339,7 +336,6 @@ func (ss *SocketService) handleIdentifyUser(conn *websocket.Conn, msg map[string
 func (ss *SocketService) handleSendRoomMessage(conn *websocket.Conn, msg map[string]interface{}) {
 	dat, e := helper.StructToMap(msg)
 	clipBoardRoom := &model.ClipBoardSendRoomMessage{}
-	log.Println("Data:", dat)
 
 	if e != nil {
 		log.Println(e)
@@ -367,7 +363,6 @@ func (ss *SocketService) handleSendRoomMessage(conn *websocket.Conn, msg map[str
 func (ss *SocketService) handleClipRoomJoined(conn *websocket.Conn, msg map[string]interface{}) {
 	dat, e := helper.StructToMap(msg)
 	clipBoardRoom := &model.ClipBoardRoomJoined{}
-	log.Println("Data:", dat)
 
 	if e != nil {
 		log.Println(e)
@@ -455,7 +450,9 @@ func (ss *SocketService) initWebcamBridge() {
 // every client currently in the webcam room. Called from the bridge's
 // consumer goroutine, so it must not block on a slow/dead client for long.
 func (ss *SocketService) broadcastWebcamFrame(frame []byte) {
+	roomsMu.RLock()
 	room, exists := rooms[webcamRoomID]
+	roomsMu.RUnlock()
 	if !exists {
 		return
 	}
@@ -482,13 +479,11 @@ func (ss *SocketService) broadcastWebcamFrame(frame []byte) {
 	}
 }
 
-// writeLocks serialises writes per connection: gorilla/websocket panics on
-// concurrent writers, and the frame pump now writes alongside the handlers.
-var writeLocks sync.Map // *websocket.Conn -> *sync.Mutex
+// A bounded set of locks serialises writes even while a connection is closing.
+var writeLocks [256]sync.Mutex
 
 func connWriteLock(c *websocket.Conn) *sync.Mutex {
-	l, _ := writeLocks.LoadOrStore(c, &sync.Mutex{})
-	return l.(*sync.Mutex)
+	return &writeLocks[(reflect.ValueOf(c).Pointer()>>4)%uintptr(len(writeLocks))]
 }
 
 func (ss *SocketService) writeWebcamJSON(conn *websocket.Conn, v interface{}) {
@@ -499,7 +494,9 @@ func (ss *SocketService) writeWebcamJSON(conn *websocket.Conn, v interface{}) {
 }
 
 func (ss *SocketService) isInWebcamRoom(conn *websocket.Conn) bool {
+	roomsMu.RLock()
 	room, exists := rooms[webcamRoomID]
+	roomsMu.RUnlock()
 	if !exists {
 		return false
 	}
@@ -667,87 +664,60 @@ func (ss *SocketService) SubscribeTopics() {
 
 }
 func (ss *SocketService) JoinRoom(roomID string, conn *websocket.Conn) {
-	log.Printf("Attempting to join room %s for connection %v", roomID, conn.RemoteAddr())
-
-	// Remove any stale membership FIRST. RemoveClient deletes the room from
-	// the map when it becomes empty, so doing it after fetching/creating the
-	// room would leave us holding an orphaned Room that broadcasts can't find.
-	ss.RemoveClient(roomID, conn)
-
-	room, exists := rooms[roomID]
-	if !exists {
+	roomsMu.Lock()
+	defer roomsMu.Unlock()
+	room := rooms[roomID]
+	if room == nil {
 		room = &Room{clients: make(map[*websocket.Conn]bool)}
 		rooms[roomID] = room
-		log.Printf("Created new room %s", roomID)
 	}
-
-	// Use defer to ensure the mutex is always unlocked
 	room.mu.Lock()
-	defer room.mu.Unlock()
-	
-	// Check if connection is already in room
-	if _, already := room.clients[conn]; already {
-		log.Printf("Connection %v is already in room %s", conn.RemoteAddr(), roomID)
-	} else {
-		room.clients[conn] = true
-		clientCount := len(room.clients)
-		log.Printf("Added to room %s. Current clients: %d", roomID, clientCount)
-	}
-
-	log.Printf("Successfully joined room %s.", roomID)
+	room.clients[conn] = true
+	room.mu.Unlock()
 }
 
 func (ss *SocketService) RemoveClient(roomID string, conn *websocket.Conn) {
-	if room, exists := rooms[roomID]; exists {
+	roomsMu.Lock()
+	defer roomsMu.Unlock()
+	if room := rooms[roomID]; room != nil {
 		room.mu.Lock()
-		defer room.mu.Unlock()
-		
-		if _, found := room.clients[conn]; found {
-			delete(room.clients, conn)
-			clientCount := len(room.clients)
-			log.Printf("Client removed from room %s. Remaining clients: %d", roomID, clientCount)
-		} else {
-			log.Printf("Client not found in room %s", roomID)
-		}
-		
-		// Cleanup empty room
+		delete(room.clients, conn)
 		if len(room.clients) == 0 {
 			delete(rooms, roomID)
-			log.Printf("Room %s removed as it has no clients", roomID)
 		}
-	} else {
-		log.Printf("Room %s not found for client removal", roomID)
+		room.mu.Unlock()
 	}
 }
 
 func (ss *SocketService) Broadcast(roomID string, msg map[string]interface{}, sender *websocket.Conn) {
-	if room, exists := rooms[roomID]; exists {
-		room.mu.Lock()
-		defer room.mu.Unlock()
-		broadcastCount := 0
-		for client := range room.clients {
-			if client != sender {
-				log.Println("Broadcasting to User", client.LocalAddr(), client.RemoteAddr())
-				err := client.WriteJSON(msg)
-				if err != nil {
-					log.Println("Write error:", err)
-					// Don't remove client immediately on write error - it might be temporary
-					// Instead, check if it's a fatal error
-					if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseNormalClosure) {
-						log.Printf("Client connection appears to be closed, removing from room %s", roomID)
-						delete(room.clients, client)
-						client.Close()
-					} else {
-						log.Printf("Non-fatal write error to client: %v", err)
-					}
-				} else {
-					broadcastCount++
-				}
-			}
-		}
-		log.Printf("Broadcasted message to %d clients in room %s", broadcastCount, roomID)
+	roomsMu.RLock()
+	room := rooms[roomID]
+	if room == nil {
+		roomsMu.RUnlock()
+		return
 	}
-	return
+	room.mu.Lock()
+	clients := make([]*websocket.Conn, 0, len(room.clients))
+	for client := range room.clients {
+		if client != sender {
+			clients = append(clients, client)
+		}
+	}
+	room.mu.Unlock()
+	roomsMu.RUnlock()
+	for _, client := range clients {
+		lock := connWriteLock(client)
+		lock.Lock()
+		client.SetWriteDeadline(time.Now().Add(4 * time.Second))
+		err := client.WriteJSON(msg)
+		client.SetWriteDeadline(time.Time{})
+		lock.Unlock()
+		if err != nil {
+			log.Println("Socket write error:", err)
+			ss.RemoveClient(roomID, client)
+			client.Close()
+		}
+	}
 }
 
 func (ss *SocketService) InitServiceConfig() {
@@ -763,6 +733,7 @@ func (s *SocketService) Start(port string) error {
 	godotenv.Load()
 	log.Println("Starting Socket Service on Port:", port)
 	s.initWebcamBridge()
+	go s.SubscribeTopics()
 	isIO := false
 	if isIO {
 		s.InitServerIO()

@@ -22,3 +22,13 @@ func (st ServiceType) String() string {
 	}
 	return names[st]
 }
+
+// SocketAction names raw websocket actions for private chat rooms.
+type SocketAction string
+
+const (
+	JoinChatRoom   SocketAction = "joinChatRoom"
+	ChatJoinResult SocketAction = "chatJoinResult"
+	ChatTyping     SocketAction = "chatTyping"
+	ChatChanged    SocketAction = "chatChanged"
+)

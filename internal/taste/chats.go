@@ -47,7 +47,7 @@ func (a *api) chats(ctx context.Context, me profile) ([]chat, error) {
 	if err != nil {
 		return out, err
 	}
-	shown := []filter{{"kind": filter{"$nin": []string{"read", "pick"}}}, {"kind": "pick", "sender": me.ID}, {"kind": "pick", "room": filter{"$in": mine}}}
+	shown := []filter{{"kind": filter{"$nin": []string{"read", "pick", "message-reaction", "message-delete"}}}, {"kind": "pick", "sender": me.ID}, {"kind": "pick", "room": filter{"$in": mine}}}
 	var latest []struct {
 		ID   string `bson:"_id"`
 		Last event

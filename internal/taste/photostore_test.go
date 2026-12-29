@@ -44,6 +44,9 @@ func (m *memoryStore) Get(_ context.Context, key string, _ int64) ([]byte, error
 func (m *memoryStore) Link(_ context.Context, key string, _ time.Duration) (string, error) {
 	return "https://signed.test/" + key, nil
 }
+func (m *memoryStore) DownloadLink(_ context.Context, key, name string, _ time.Duration) (string, error) {
+	return "https://signed.test/" + key + "?download=1", nil
+}
 func (m *memoryStore) DeleteFile(_ context.Context, key string) error {
 	m.Lock()
 	defer m.Unlock()

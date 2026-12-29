@@ -61,6 +61,9 @@ func (a *api) pushText(ctx context.Context, job pushJob) (title, body string, er
 	if err != nil {
 		return "", "", err
 	}
+	if e.Deleted {
+		return "", "", nil
+	}
 	session := "session"
 	if e.Kind == "join" || e.Kind == "finish" {
 		var invite event
@@ -75,6 +78,16 @@ func (a *api) pushText(ctx context.Context, job pushJob) (title, body string, er
 	switch e.Kind {
 	case "message":
 		body = preview(e.Body)
+		if e.Attachment != nil {
+			if strings.HasPrefix(e.Attachment.Type, "image/") {
+				body = "Sent a photo."
+			} else {
+				body = "Sent a file."
+			}
+			if e.Body != "" {
+				body = strings.TrimSuffix(body, ".") + ": " + preview(e.Body)
+			}
+		}
 	case "invite":
 		body = "Invited you to a " + e.Body + " session."
 	case "join":

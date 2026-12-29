@@ -103,7 +103,7 @@ func TestSocial(t *testing.T) {
 	}
 	act := func(u, p, k, b, n, room string, status int) {
 		t.Helper()
-		call(u, "POST", "/action", action{p, k, b, n, room}, status)
+		call(u, "POST", "/action", action{p, k, b, n, room, 0, 0, ""}, status)
 	}
 	const nonce = "00000000-0000-0000-0000-000000000001"
 	const room = "00000000-0000-0000-0000-000000000002"

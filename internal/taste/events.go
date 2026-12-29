@@ -2,6 +2,9 @@ package taste
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
@@ -15,6 +18,13 @@ type event struct {
 	Seq                                   int64
 	Sender, Peer, Kind, Body, Room, Nonce string
 	Created                               time.Time
+	Target, ReplyTo                       int64             `bson:",omitempty" json:",omitempty"`
+	Deleted                               bool              `bson:",omitempty" json:",omitempty"`
+	Reactions                             map[string]string `bson:",omitempty" json:",omitempty"`
+	Quote                                 *quote            `bson:"-" json:",omitempty"`
+	Fingerprint                           string            `json:"-"`
+	AttachmentID                          string            `bson:"attachmentid,omitempty" json:"-"`
+	Attachment                            *attachment       `bson:",omitempty" json:",omitempty"`
 }
 
 func (a *api) act(ctx context.Context, id string, x action) (any, string, error) {
@@ -39,6 +49,9 @@ func (a *api) act(ctx context.Context, id string, x action) (any, string, error)
 		return nil, "", err
 	}
 	x.Body = strings.TrimSpace(x.Body)
+	if x.Kind != "message" && x.Attachment != "" || x.Kind != "message" && x.ReplyTo != 0 || x.Kind != "message-reaction" && x.Kind != "message-delete" && x.Target != 0 {
+		return nil, "", invalid
+	}
 	if x.Kind == "report" {
 		if x.Body == "" {
 			return nil, "", invalid
@@ -90,7 +103,11 @@ func (a *api) act(ctx context.Context, id string, x action) (any, string, error)
 	var old action
 	err = a.c("events").FindOne(ctx, filter{"sender": id, "nonce": x.Nonce}).Decode(&old)
 	if err == nil {
-		if old != x {
+		var saved struct{ Fingerprint string }
+		if e := a.c("events").FindOne(ctx, filter{"sender": id, "nonce": x.Nonce}).Decode(&saved); e != nil {
+			return nil, "", e
+		}
+		if saved.Fingerprint != "" && saved.Fingerprint != actionFingerprint(x) || saved.Fingerprint == "" && old != x {
 			return nil, "", conflict
 		}
 		return true, "", nil
@@ -99,9 +116,62 @@ func (a *api) act(ctx context.Context, id string, x action) (any, string, error)
 		return nil, "", err
 	}
 	switch x.Kind {
-	case "message", "read":
-		if x.Room != "" || x.Body == "" {
+	case "message-reaction", "message-delete":
+		if x.Room != "" || x.ReplyTo != 0 || x.Target < 1 {
 			return nil, "", invalid
+		}
+		var target event
+		e := a.c("events").FindOne(ctx, filter{"seq": x.Target, "kind": "message", "$or": []filter{{"sender": id, "peer": x.Peer}, {"sender": x.Peer, "peer": id}}}).Decode(&target)
+		if e != nil {
+			return nil, "", e
+		}
+		if target.Deleted {
+			return nil, "", denied
+		}
+		if x.Kind == "message-delete" {
+			if target.Sender != id || x.Body != "" {
+				return nil, "", denied
+			}
+			fingerprint := target.Fingerprint
+			if fingerprint == "" {
+				fingerprint = actionFingerprint(action{Peer: target.Peer, Kind: target.Kind, Body: target.Body, Nonce: target.Nonce, Room: target.Room, Target: target.Target, ReplyTo: target.ReplyTo})
+			}
+			if target.Attachment != nil {
+				if err = a.checkLater(ctx, target.Attachment.Key); err != nil {
+					return nil, "", err
+				}
+			}
+			_, err = a.c("events").UpdateOne(ctx, filter{"seq": x.Target}, filter{"$set": filter{"body": "Message deleted", "deleted": true, "fingerprint": fingerprint}, "$unset": filter{"reactions": "", "attachment": ""}})
+			if err == nil {
+				_, err = a.c("push_jobs").DeleteMany(ctx, filter{"seq": x.Target})
+			}
+		} else {
+			if !reactionAllowed(x.Body) {
+				return nil, "", invalid
+			}
+			field := "reactions." + id
+			update := filter{"$set": filter{field: x.Body}}
+			if target.Reactions[id] == x.Body {
+				update = filter{"$unset": filter{field: ""}}
+			}
+			_, err = a.c("events").UpdateOne(ctx, filter{"seq": x.Target}, update)
+		}
+		if err != nil {
+			return nil, "", err
+		}
+	case "message", "read":
+		if x.Room != "" || (x.Body == "" && (x.Kind != "message" || x.Attachment == "")) || x.Target != 0 || (x.Kind == "read" && x.ReplyTo != 0) {
+			return nil, "", invalid
+		}
+		if x.Kind == "message" && x.ReplyTo != 0 {
+			var target event
+			e := a.c("events").FindOne(ctx, filter{"seq": x.ReplyTo, "kind": "message", "$or": []filter{{"sender": id, "peer": x.Peer}, {"sender": x.Peer, "peer": id}}}).Decode(&target)
+			if e != nil {
+				return nil, "", e
+			}
+			if target.Deleted {
+				return nil, "", denied
+			}
 		}
 		if x.Kind == "read" {
 			seq, e := strconv.ParseInt(x.Body, 10, 64)
@@ -109,7 +179,7 @@ func (a *api) act(ctx context.Context, id string, x action) (any, string, error)
 				return nil, "", invalid
 			}
 			var target event
-			e = a.c("events").FindOne(ctx, filter{"seq": seq, "peer": id, "sender": x.Peer, "kind": filter{"$ne": "read"}}).Decode(&target)
+			e = a.c("events").FindOne(ctx, filter{"seq": seq, "peer": id, "sender": x.Peer, "kind": filter{"$nin": []string{"read", "message-reaction", "message-delete"}}}).Decode(&target)
 			if e == mongo.ErrNoDocuments {
 				return nil, "", invalid
 			}
@@ -175,13 +245,29 @@ func (a *api) act(ctx context.Context, id string, x action) (any, string, error)
 	default:
 		return nil, "", invalid
 	}
+	var file *attachment
+	if x.Attachment != "" {
+		var stage stagedAttachment
+		e := a.c("attachment_uploads").FindOne(ctx, filter{"_id": x.Attachment, "owner": id, "peer": x.Peer, "used": false, "expires": filter{"$gt": time.Now()}}).Decode(&stage)
+		if e != nil {
+			return nil, "", e
+		}
+		result, e := a.c("attachment_uploads").UpdateOne(ctx, filter{"_id": x.Attachment, "used": false, "expires": filter{"$gt": time.Now()}}, filter{"$set": filter{"used": true}})
+		if e != nil {
+			return nil, "", e
+		}
+		if result.MatchedCount != 1 {
+			return nil, "", conflict
+		}
+		file = &stage.File
+	}
 	var seq struct{ Value int64 }
 	err = a.c("counters").FindOneAndUpdate(ctx, filter{"_id": "seq"}, filter{"$inc": filter{"value": 1}}, options.FindOneAndUpdate().SetReturnDocument(options.After)).Decode(&seq)
 	if err != nil {
 		return nil, "", err
 	}
-	_, err = a.c("events").InsertOne(ctx, event{seq.Value, id, x.Peer, x.Kind, x.Body, x.Room, x.Nonce, time.Now().UTC()})
-	if err == nil && x.Kind != "read" {
+	_, err = a.c("events").InsertOne(ctx, event{Seq: seq.Value, Sender: id, Peer: x.Peer, Kind: x.Kind, Body: x.Body, Room: x.Room, Nonce: x.Nonce, Created: time.Now().UTC(), Target: x.Target, ReplyTo: x.ReplyTo, Fingerprint: actionFingerprint(x), AttachmentID: x.Attachment, Attachment: file})
+	if err == nil && x.Kind != "read" && x.Kind != "message-reaction" && x.Kind != "message-delete" {
 		err = a.enqueue(ctx, id, x.Peer, x.Kind, seq.Value)
 	}
 	return true, peer.UID, err
@@ -216,13 +302,23 @@ func (a *api) history(ctx context.Context, id, peer, before string, export bool)
 		}
 		f["seq"] = filter{"$lt": v}
 	}
+	f["kind"] = filter{"$nin": []string{"message-reaction", "message-delete"}}
 	rows, err := a.c("events").Find(ctx, f, options.Find().SetSort(bson.D{{Key: "seq", Value: -1}}).SetLimit(100))
 	if err != nil {
 		return nil, err
 	}
 	out := []event{}
-	if err = rows.All(ctx, &out); err != nil || export {
-		return out, err
+	if err = rows.All(ctx, &out); err != nil {
+		return nil, err
+	}
+	if export {
+		if err = a.populateQuotes(ctx, out); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+	if err = a.populateQuotes(ctx, out); err != nil {
+		return nil, err
 	}
 	return a.concealPicks(ctx, id, out)
 }
@@ -256,4 +352,40 @@ func (a *api) concealPicks(ctx context.Context, id string, rows []event) ([]even
 		}
 	}
 	return out, nil
+}
+
+type quote struct {
+	Seq          int64
+	Sender, Body string
+	Deleted      bool
+	Attachment   *attachment `json:",omitempty"`
+}
+
+func actionFingerprint(x action) string {
+	b, _ := json.Marshal(x)
+	return fmt.Sprintf("%x", sha256.Sum256(b))
+}
+func reactionAllowed(s string) bool {
+	switch s {
+	case "❤️", "👍", "😂", "😮", "😢", "🔥":
+		return true
+	}
+	return false
+}
+func (a *api) populateQuotes(ctx context.Context, events []event) error {
+	for i := range events {
+		if events[i].ReplyTo == 0 {
+			continue
+		}
+		var target event
+		e := a.c("events").FindOne(ctx, filter{"seq": events[i].ReplyTo, "kind": "message", "$or": []filter{{"sender": events[i].Sender, "peer": events[i].Peer}, {"sender": events[i].Peer, "peer": events[i].Sender}}}).Decode(&target)
+		if e == mongo.ErrNoDocuments {
+			continue
+		}
+		if e != nil {
+			return e
+		}
+		events[i].Quote = &quote{Seq: target.Seq, Sender: target.Sender, Body: target.Body, Deleted: target.Deleted, Attachment: target.Attachment}
+	}
+	return nil
 }

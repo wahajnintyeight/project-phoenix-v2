@@ -54,7 +54,7 @@ func TestPushText(t *testing.T) {
 		if kind == "invite" {
 			nonce = room
 		}
-		h.call(from, "POST", "/action", action{to.ID, kind, body, nonce, room}, 200)
+		h.call(from, "POST", "/action", action{to.ID, kind, body, nonce, room, 0, 0, ""}, 200)
 	}
 	act("ari", tala, "connect", "", "")
 	expect("ari: Wants to connect with you. You both like Heat and Arrival.")

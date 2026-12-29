@@ -42,7 +42,7 @@ func (r *RabbitMQ) PublishMessage(data map[string]interface{}, serviceName strin
 		return
 	} else {
 		log.Println("Broker Instance | Publish", &r.RabbitMQBroker)
-		log.Println("Message published to: ", topicName, " | Data: ", data, " | Service: ", serviceName)
+		log.Println("Message published to: ", topicName, " | Service: ", serviceName)
 	}
 
 }
@@ -84,7 +84,7 @@ func ReturnRabbitMQConnString() string {
 	rUser := os.Getenv("RABBITMQ_USERNAME")
 	rPass := os.Getenv("RABBITMQ_PASSWORD")
 	// rPort := os.Getenv("RABBITMQ_PORT")
-	log.Println("RABBITMQ_HOST: ", rHost, " RABBITMQ_USERNAME: ", rUser, " Password: ", rPass[:2])
+	log.Println("Preparing RabbitMQ connection")
 	// connString := "amqps://" + rUser + ":" + rPass + "@" + rHost + ":" + rPort + "/"
 	connString := "amqps://" + rUser + ":" + rPass + "@" + rHost + "/" + rUser  
 	return connString
