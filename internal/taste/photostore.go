@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"log"
+	"strings"
 	"time"
 
 	"go.mongodb.org/mongo-driver/mongo"
@@ -19,6 +20,7 @@ type photoStore interface {
 	Put(ctx context.Context, key string, data []byte, mimeType string) error
 	Get(ctx context.Context, key string, limit int64) ([]byte, error)
 	Link(ctx context.Context, key string, ttl time.Duration) (string, error)
+	DownloadLink(ctx context.Context, key, name string, ttl time.Duration) (string, error)
 	DeleteFile(ctx context.Context, key string) error
 }
 
@@ -154,6 +156,29 @@ func (a *api) cleanPhotos(ctx context.Context, now time.Time) error {
 			return err
 		}
 		if used == 0 {
+			used, err = a.c("events").CountDocuments(ctx, filter{"attachment.key": d.ID})
+			if err != nil {
+				return err
+			}
+		}
+		if used == 0 {
+			used, err = a.c("attachment_uploads").CountDocuments(ctx, filter{"file.key": d.ID, "used": false, "expires": filter{"$gt": now.Add(-time.Minute)}})
+			if err != nil {
+				return err
+			}
+		}
+		if used != 0 && strings.HasPrefix(d.ID, "tunescene/attachments/") {
+			// A still-staged file needs another check after it expires.
+			if count, e := a.c("attachment_uploads").CountDocuments(ctx, filter{"file.key": d.ID, "used": false}); e != nil {
+				return e
+			} else if count != 0 {
+				if e = a.checkLater(ctx, d.ID); e != nil {
+					return e
+				}
+				continue
+			}
+		}
+		if used == 0 {
 			if err = a.photos.DeleteFile(ctx, d.ID); err != nil {
 				return err
 			}
@@ -163,7 +188,8 @@ func (a *api) cleanPhotos(ctx context.Context, now time.Time) error {
 			return err
 		}
 	}
-	return nil
+	_, err = a.c("attachment_uploads").DeleteMany(ctx, filter{"expires": filter{"$lt": now.Add(-time.Minute)}})
+	return err
 }
 
 func (a *api) photoLoop() {

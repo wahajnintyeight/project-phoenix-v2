@@ -129,7 +129,7 @@ func TestBlindSwap(t *testing.T) {
 	const room = "11111111-1111-4111-8111-111111111111"
 	act := func(u, peer, kind, body, nonce string, status int) {
 		t.Helper()
-		h.call(u, "POST", "/action", action{peer, kind, body, nonce, room}, status)
+		h.call(u, "POST", "/action", action{peer, kind, body, nonce, room, 0, 0, ""}, status)
 	}
 	const n1, n2, n3, n4, n5 = "aaaaaaaa-0000-4000-8000-000000000001", "aaaaaaaa-0000-4000-8000-000000000002", "aaaaaaaa-0000-4000-8000-000000000003", "aaaaaaaa-0000-4000-8000-000000000004", "aaaaaaaa-0000-4000-8000-000000000005"
 	// Pick before the room exists or is joined is refused.
@@ -162,7 +162,7 @@ func TestBlindSwap(t *testing.T) {
 		t.Fatal("pick in other member's export")
 	}
 	// A third friend can neither pick in nor see this room.
-	h.call("moe", "POST", "/action", action{ari.ID, "pick", "Spy", n5, room}, 404)
+	h.call("moe", "POST", "/action", action{ari.ID, "pick", "Spy", n5, room, 0, 0, ""}, 404)
 	if got := picks(h.events("moe", ari.ID)); len(got) != 0 {
 		t.Fatal("outsider saw pick")
 	}

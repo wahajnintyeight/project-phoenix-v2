@@ -239,7 +239,11 @@ jobs:
           if [[ -f "$firebase_path" ]]; then
             override="$RUNNER_TEMP/phoenix-firebase-$GITHUB_RUN_ID.yml"
             trap 'rm -f "$override"' EXIT
-            printf 'services:\n  api-gateway:\n    volumes:\n      - "%s:/app/internal/service-configs/api-gateway/firebase-auth-key.json:ro"\n' "$firebase_path" > "$override"
+            echo 'services:' > "$override"
+            # The socket service checks the same sign-ins for chat rooms.
+            for name in api-gateway socket-service; do
+              printf '  %s:\n    volumes:\n      - "%s:/app/internal/service-configs/api-gateway/firebase-auth-key.json:ro"\n' "$name" "$firebase_path" >> "$override"
+            done
             compose+=(--file "$override")
           fi
 

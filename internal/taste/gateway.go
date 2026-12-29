@@ -27,19 +27,21 @@ type identity struct {
 	recent bool
 }
 type api struct {
-	db        *mongo.Database
-	spotify   *spotifyClient
-	photos    photoStore
-	music     catalogue
-	clock     func() int64
-	verify    func(context.Context, string) (identity, error)
-	weights   [5]float64
-	mu        sync.Mutex
-	listeners map[string]map[chan bool]bool
-	counts    map[string]int
-	minute    int64
-	indexMu   sync.Mutex
-	prepared  bool
+	db                *mongo.Database
+	spotify           *spotifyClient
+	photos            photoStore
+	music             catalogue
+	clock             func() int64
+	verify            func(context.Context, string) (identity, error)
+	weights           [5]float64
+	mu                sync.Mutex
+	listeners         map[string]map[chan bool]bool
+	counts            map[string]int
+	minute            int64
+	indexMu           sync.Mutex
+	prepared          bool
+	notices           chan chatNotice
+	publishChatChange func(string, string)
 }
 
 func Mount(next http.Handler, prefix string) http.Handler {
@@ -105,7 +107,9 @@ func newAPI(dsn string) (*api, error) {
 		return nil, e
 	}
 	database := pool.Client.Database(os.Getenv("MONGO_DB_NAME"))
-	a := &api{db: database, spotify: newSpotifyClient(), music: newMusicService(), weights: [5]float64{35, 35, 15, 10, 5}}
+	a := &api{db: database, notices: make(chan chatNotice, 128), spotify: newSpotifyClient(), music: newMusicService(), weights: [5]float64{35, 35, 15, 10, 5}}
+	a.publishChatChange = publishChatChange
+	go a.chatNoticeLoop()
 	if store, _, e := aws.NewS3ServiceFromEnv(); e == nil {
 		a.photos = store
 	} else {
@@ -170,6 +174,14 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(429)
 		return
 	}
+	if r.URL.Path == "/attachments" && r.Method == "POST" {
+		if err := a.prepare(ctx); err != nil {
+			w.WriteHeader(503)
+			return
+		}
+		a.uploadAttachment(w, r.WithContext(ctx), user)
+		return
+	}
 	if r.URL.Path == "/live" && r.Method == "GET" {
 		a.live(w, r, user.uid, token)
 		return
@@ -185,6 +197,7 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	var result any
 	var peer string
+	var notice action
 	if listening(r.URL.Path) {
 		result, e = a.listen(ctx, user, r)
 	} else if r.Method == "GET" || r.URL.Path == "/spotify" {
@@ -198,6 +211,9 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if err = a.prepare(ctx); err != nil {
 			w.WriteHeader(503)
 			return
+		}
+		if r.Method == "POST" && r.URL.Path == "/action" {
+			_ = json.Unmarshal(data, &notice)
 		}
 		session, err := a.db.Client().StartSession()
 		if err != nil {
@@ -244,6 +260,10 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method != "GET" {
+		switch notice.Kind {
+		case "message", "read", "message-reaction", "message-delete", "block", "pass":
+			a.queueChatNotice(user.uid, notice.Peer)
+		}
 		a.signal(user.uid)
 		if peer != "" {
 			a.signal(peer)

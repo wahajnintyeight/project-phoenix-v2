@@ -23,7 +23,7 @@ func TestChats(t *testing.T) {
 		if kind == "invite" {
 			nonce = room
 		}
-		h.call(from, "POST", "/action", action{to.ID, kind, body, nonce, room}, 200)
+		h.call(from, "POST", "/action", action{to.ID, kind, body, nonce, room, 0, 0, ""}, 200)
 	}
 	var list []chat
 	// "name:last text:unread" for each row.

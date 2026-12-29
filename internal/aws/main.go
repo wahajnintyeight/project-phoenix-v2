@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime"
 	"os"
 	"strings"
 	"time"
@@ -230,4 +231,14 @@ func (s *S3Service) Get(ctx context.Context, key string, limit int64) ([]byte, e
 		err = fmt.Errorf("file is larger than %d bytes", limit)
 	}
 	return data, err
+}
+
+// DownloadLink requires browsers to download non-image attachments.
+func (s *S3Service) DownloadLink(ctx context.Context, key, name string, ttl time.Duration) (string, error) {
+	disposition := mime.FormatMediaType("attachment", map[string]string{"filename": name})
+	link, err := s3.NewPresignClient(s.client).PresignGetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(s.bucketName), Key: aws.String(key), ResponseContentDisposition: aws.String(disposition)}, s3.WithPresignExpires(ttl))
+	if err != nil {
+		return "", err
+	}
+	return link.URL, nil
 }
