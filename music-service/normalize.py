@@ -2,14 +2,16 @@ import re
 from urllib.parse import urlsplit, urlunsplit
 
 VIDEO = re.compile(r"^[A-Za-z0-9_-]{11}$")
-VERSION = re.compile(r"(?:\(|\[|\s[-–—]\s)(live|remix|cover|karaoke|sped up|acoustic|demo|instrumental)(?:\b[^\])]*[\])]|$)", re.I)
+KIND = r"\b(live|remix|cover|karaoke|sped up|acoustic|demo|instrumental)\b"
+# Only inside brackets or after a dash, so "Live and Let Die" is not a live take.
+VERSION = re.compile(r"[(\[][^)\]]*?" + KIND + r"|\s[-–—]\s.*?" + KIND, re.I)
 
 
 def artwork(item):
     images = item.get("thumbnails") or item.get("thumbnail") or []
-    if not images:
+    if not isinstance(images, list) or not images:
         return ""
-    url = images[-1].get("url", "")
+    url = images[-1].get("url") or ""
     return re.sub(r"=w\d+-h\d+", "=w600-h600", url)
 
 
@@ -39,4 +41,4 @@ def music(item, kind=None):
             "Year": str(item.get("year") or ""), "Explicit": bool(item.get("isExplicit")),
             "Disc": item.get("discNumber") or 0, "Number": item.get("trackNumber") or 0,
             "Playable": kind == "song" and bool(ident and VIDEO.fullmatch(ident)) and item.get("isAvailable", True),
-            "Version": match.group(1).lower() if match else ""}
+            "Version": (match[1] or match[2]).lower() if match else ""}

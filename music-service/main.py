@@ -5,7 +5,8 @@ from collections import OrderedDict
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import Response
-from provider import YTProvider
+from ytmusicapi.exceptions import YTMusicServerError
+from provider import NotFound, YTProvider
 from normalize import VIDEO
 
 app = FastAPI()
@@ -13,6 +14,8 @@ provider = YTProvider()
 cache = OrderedDict()
 inflight = {}
 semaphore = asyncio.Semaphore(4)
+# How long a caller waits, in seconds. The gateway gives up just after.
+PATIENCE = 10
 ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 
@@ -37,12 +40,15 @@ async def fetch(key, ttl, operation):
                 inflight.pop(key, None)
         inflight[key] = asyncio.create_task(run())
     try:
-        return await asyncio.wait_for(asyncio.shield(inflight[key]), timeout=10)
-    except LookupError as exc:
+        return await asyncio.wait_for(asyncio.shield(inflight[key]), timeout=PATIENCE)
+    except NotFound as exc:
         raise HTTPException(status_code=404) from exc
     except Exception as exc:
-        status = getattr(getattr(exc, "response", None), "status_code", None)
-        raise HTTPException(status_code=429 if status == 429 else 502) from exc
+        # ytmusicapi gives the status only in its message. YouTube answers 400
+        # for an ID that is well formed but does not exist.
+        found = re.search(r"HTTP (\d{3})", str(exc)) if isinstance(exc, YTMusicServerError) else None
+        status = int(found[1]) if found else 404 if str(exc).startswith("No content returned") else 0
+        raise HTTPException(status_code=404 if status in (400, 404) else 429 if status == 429 else 502) from exc
 
 
 @app.exception_handler(RequestValidationError)

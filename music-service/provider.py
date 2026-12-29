@@ -5,6 +5,10 @@ from ytmusicapi import YTMusic
 from normalize import artwork, music, people
 
 
+class NotFound(Exception):
+    pass
+
+
 class Provider(ABC):
     @abstractmethod
     def search(self, query, kind, limit): ...
@@ -50,18 +54,5 @@ class YTProvider(Provider):
     def track(self, ident):
         rows = self.yt.get_watch_playlist(ident, limit=1).get("tracks") or []
         if not rows or rows[0].get("videoId") != ident:
-            raise LookupError("track not found")
+            raise NotFound(ident)
         return music(rows[0])
-
-
-class FixtureProvider(Provider):
-    def __init__(self, fixtures):
-        self.fixtures = fixtures
-    def search(self, query, kind, limit):
-        return self.fixtures[("search", query, kind, limit)]
-    def album(self, ident):
-        return self.fixtures[("album", ident)]
-    def artist(self, ident):
-        return self.fixtures[("artist", ident)]
-    def track(self, ident):
-        return self.fixtures[("track", ident)]

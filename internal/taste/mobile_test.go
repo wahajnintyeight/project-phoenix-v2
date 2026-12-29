@@ -43,9 +43,14 @@ func TestMobileUI(t *testing.T) {
 		return identity{s, true}, nil
 	}}
 	a.spotify = testSpotifyClient(t)
+	a.music = &testCatalogue{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Header().Set("X-Social-API", "1"); a.ServeHTTP(w, r) }))
 	defer server.Close()
 	cmd := exec.Command("node", filepath.Join("node_modules", "jest", "bin", "jest.js"), "--runInBand", "--config", "jest.config.cjs")
+	// Limits a run to one file while working on it.
+	if only := os.Getenv("SOCIAL_UI_ONLY"); only != "" {
+		cmd.Args = append(cmd.Args, only)
+	}
 	cmd.Dir = root
 	cmd.Env = append(os.Environ(), "SOCIAL_UI_URL="+server.URL, "EXPO_NO_DOTENV=1")
 	cmd.Stdout = os.Stdout
