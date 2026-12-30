@@ -14,6 +14,7 @@ services:
   api-gateway:
     image: ghcr.io/wahajnintyeight/apigateway:latest
     container_name: ppv2-api-gateway
+    restart: unless-stopped
     env_file:
       - .env
     ports:
@@ -23,6 +24,7 @@ services:
   socket-service:
     image: ghcr.io/wahajnintyeight/socketservice:latest
     container_name: ppv2-socket-service
+    restart: unless-stopped
     env_file:
       - .env
     ports:
@@ -32,6 +34,7 @@ services:
   sse-service:
     image: ghcr.io/wahajnintyeight/sse-service:latest
     container_name: ppv2-sse-service
+    restart: unless-stopped
     volumes:
       - /var/www/project-phoenix-v2/internal/service-configs/sse-service/utils/deno:/app/internal/service-configs/sse-service/utils/deno:ro
       - /var/www/project-phoenix-v2/cookies/www.youtube.com_cookies.txt:/app/internal/service-configs/sse-service/cookies/www.youtube.com_cookies.txt
@@ -48,6 +51,7 @@ services:
   api-gateway-grpc:
     image: ghcr.io/wahajnintyeight/apigateway-grpc:latest
     container_name: ppv2-api-gateway-grpc
+    restart: unless-stopped
     env_file:
       - .env
     ports:
@@ -57,6 +61,7 @@ services:
   worker-service:
     image: ghcr.io/wahajnintyeight/worker-service:latest
     container_name: ppv2-worker-service
+    restart: unless-stopped
     env_file:
       - .env
     ports:
