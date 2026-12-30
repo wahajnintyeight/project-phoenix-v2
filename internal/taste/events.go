@@ -365,13 +365,6 @@ func actionFingerprint(x action) string {
 	b, _ := json.Marshal(x)
 	return fmt.Sprintf("%x", sha256.Sum256(b))
 }
-func reactionAllowed(s string) bool {
-	switch s {
-	case "❤️", "👍", "😂", "😮", "😢", "🔥":
-		return true
-	}
-	return false
-}
 func (a *api) populateQuotes(ctx context.Context, events []event) error {
 	seqs := make([]int64, 0, len(events))
 	for _, e := range events {

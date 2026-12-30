@@ -36,8 +36,8 @@ func TestMessageMutations(t *testing.T) {
 	if len(events) != 1 || events[0].Reactions[tala.ID] != "👍" {
 		t.Fatal(events)
 	}
-	send("tala", action{Peer: ari.ID, Kind: "message-reaction", Body: "🔥", Target: seq}, 200)
-	send("tala", action{Peer: ari.ID, Kind: "message-reaction", Body: "🔥", Target: seq}, 200)
+	send("tala", action{Peer: ari.ID, Kind: "message-reaction", Body: "🎧", Target: seq}, 200)
+	send("tala", action{Peer: ari.ID, Kind: "message-reaction", Body: "🎧", Target: seq}, 200)
 	events = nil
 	json.Unmarshal(h.call("ari", "GET", "/events?peer="+tala.ID, nil, 200), &events)
 	if len(events[0].Reactions) != 0 {
