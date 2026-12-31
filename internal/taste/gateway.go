@@ -38,7 +38,7 @@ type api struct {
 	// cancelled, which takes a network call.
 	verify, confirm   func(context.Context, string) (identity, error)
 	logins            *signin.Logins
-	weights           [5]float64
+	weights           [3]float64
 	mu                sync.Mutex
 	listeners         map[string]map[chan bool]bool
 	signals           map[string]int64
@@ -116,7 +116,7 @@ func newAPI(dsn string) (*api, error) {
 		return nil, e
 	}
 	database := pool.Client.Database(os.Getenv("MONGO_DB_NAME"))
-	a := &api{db: database, notices: make(chan chatNotice, 128), spotify: newSpotifyClient(), music: newMusicService(), weights: [5]float64{35, 35, 15, 10, 5}}
+	a := &api{db: database, notices: make(chan chatNotice, 128), spotify: newSpotifyClient(), music: newMusicService(), weights: [3]float64{35, 35, 15}}
 	a.publishChatChange = publishChatChange
 	a.discover = newDiscoverCache()
 	go a.chatNoticeLoop()
@@ -127,8 +127,13 @@ func newAPI(dsn string) (*api, error) {
 	}
 	if raw := os.Getenv("SOCIAL_WEIGHTS"); raw != "" {
 		var w []float64
-		if json.Unmarshal([]byte(raw), &w) != nil || len(w) != 5 {
+		if json.Unmarshal([]byte(raw), &w) != nil || len(w) != 3 && len(w) != 5 {
 			return nil, invalid
+		}
+		if len(w) == 5 {
+			// Older settings also weighed intentions and languages, which no longer count.
+			log.Print("SOCIAL_WEIGHTS takes three numbers: music, screen, curious about. Ignoring the last two.")
+			w = w[:3]
 		}
 		for i, n := range w {
 			if n < 0 || n > 100 {

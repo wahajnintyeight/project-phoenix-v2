@@ -65,6 +65,11 @@ func TestDiscoverCache(t *testing.T) {
 	if stored("ari", "/people?country=Spain") || stored("ari", "/people?after=x") {
 		t.Error("another page was answered with this one")
 	}
+	_, key := d.find(ctx, "ari", get("/people?country=Spain&country=Japan"))
+	d.keep(ctx, key, page{})
+	if !stored("ari", "/people?country=japan&country=spain") || stored("ari", "/people?country=Spain") {
+		t.Error("a page was kept for the wrong countries")
+	}
 	// Looking someone up and other lists are never stored.
 	for _, path := range []string{"/people?q=tala", "/connections", "/requests"} {
 		if _, key := d.find(ctx, "ari", get(path)); key != "" {
@@ -90,7 +95,7 @@ func TestDiscoverCache(t *testing.T) {
 	after("/device", "", "", true, true, true)
 
 	// A page read before a change must not be found after it.
-	_, key := d.find(ctx, "ari", get("/people?after=late"))
+	_, key = d.find(ctx, "ari", get("/people?after=late"))
 	d.changed(httptest.NewRequest("POST", "/action", nil), "block", "tala", "ari")
 	d.keep(ctx, key, page{})
 	if stored("ari", "/people?after=late") {

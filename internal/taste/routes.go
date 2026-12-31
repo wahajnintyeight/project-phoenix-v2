@@ -140,6 +140,10 @@ func (a *api) route(ctx context.Context, u identity, r *http.Request) (any, stri
 		p.Photos = append([]string{}, m.Data.Photos...)
 		p.Spotify = m.Data.Spotify
 		p.Captions = m.Data.Captions
+		// Apps that do not know about preferences leave them out.
+		if p.Preferences == nil {
+			p.Preferences = m.Data.Preferences
+		}
 		if p.Widgets == nil {
 			p.Widgets = []widget{}
 		}
@@ -149,7 +153,7 @@ func (a *api) route(ctx context.Context, u identity, r *http.Request) (any, stri
 			p.Tags = map[string][]string{}
 		}
 		m.Data = p
-		m.Country = strings.ToLower(p.Country)
+		m.Country = strings.ToLower(strings.TrimSpace(p.Country))
 		_, err = a.c("profiles").ReplaceOne(ctx, filter{"_id": m.ID}, m, options.Replace().SetUpsert(true))
 		return p, "", err
 	}
@@ -313,11 +317,12 @@ func (a *api) list(ctx context.Context, me profile, rels map[string]relation, r 
 	out := page{People: []person{}}
 	q := r.URL.Query()
 	after := q.Get("after")
-	if after != "" && !uuid.MatchString(after) {
-		return out, invalid
-	}
 	me = public(me)
 	text := strings.TrimSpace(q.Get("q"))
+	discover := r.URL.Path == "/people" && text == ""
+	if !discover && after != "" && !uuid.MatchString(after) {
+		return out, invalid
+	}
 	exclude := []string{me.ID}
 	contacts := []string{}
 	friends := []string{}
@@ -333,6 +338,9 @@ func (a *api) list(ctx context.Context, me profile, rels map[string]relation, r 
 			friends = append(friends, id)
 		}
 	}
+	if discover {
+		return a.ranked(ctx, me, rels, exclude, countries(q["country"]), after)
+	}
 	f := filter{"_id": filter{"$gt": after, "$nin": exclude}, "data.visible": true}
 	if r.URL.Path == "/connections" {
 		f = filter{"_id": filter{"$gt": after, "$in": contacts}, "$or": []filter{{"data.visible": true}, {"_id": filter{"$in": friends}}}}
@@ -340,16 +348,12 @@ func (a *api) list(ctx context.Context, me profile, rels map[string]relation, r 
 		if utf8.RuneCountInString(text) > 80 {
 			return out, invalid
 		}
-		if text != "" {
-			// Only a whole username finds someone, wherever they live.
-			name := strings.ToLower(strings.TrimPrefix(text, "@"))
-			if !handle.MatchString(name) {
-				return out, nil
-			}
-			f["data.handle"] = name
-		} else if country := q.Get("country"); country != "" {
-			f["country"] = strings.ToLower(country)
+		// Only a whole username finds someone, wherever they live.
+		name := strings.ToLower(strings.TrimPrefix(text, "@"))
+		if !handle.MatchString(name) {
+			return out, nil
 		}
+		f["data.handle"] = name
 	}
 	rows, err := a.c("profiles").Find(ctx, f, options.Find().SetSort(bson.D{{Key: "_id", Value: 1}}).SetLimit(31))
 	if err != nil {

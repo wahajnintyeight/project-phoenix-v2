@@ -18,6 +18,18 @@ type profile struct {
 	Widgets                                           []widget
 	Spotify                                           *spotifyTaste
 	Captions                                          map[string]string
+	// Private. Missing until the member saves some.
+	Preferences *preferences `json:",omitempty" bson:",omitempty"`
+}
+
+// preferences are who a member wants to see in Discover.
+type preferences struct {
+	// Empty means everywhere.
+	Country string
+}
+
+func (p *preferences) valid() bool {
+	return p == nil || len(p.Country) <= 100
 }
 
 var fields = map[string]int{"artists": 0, "songs": 0, "albums": 0, "genres": 0, "movies": 1, "shows": 1, "directors": 1, "actors": 1, "film genres": 1, "curious about": 2, "intentions": 3, "languages": 4, "watched": -1, "watchlist": -1}
@@ -30,7 +42,7 @@ func (p *profile) valid(now time.Time) bool {
 	if e != nil || dob.AddDate(18, 0, 0).After(now) || dob.Year() < 1900 || !handle.MatchString(p.Handle) || p.Name == "" || len(p.Name) > 100 || len(p.Bio) > 800 || len(p.Prompt) > 500 || len(p.Country)+len(p.City) > 160 {
 		return false
 	}
-	if len(p.Hidden) > len(fields) || !validWidgets(p.Widgets) {
+	if len(p.Hidden) > len(fields) || !validWidgets(p.Widgets) || !p.Preferences.valid() {
 		return false
 	}
 	for _, k := range p.Hidden {
@@ -52,6 +64,7 @@ func (p *profile) valid(now time.Time) bool {
 }
 func public(p profile) profile {
 	p.DOB = ""
+	p.Preferences = nil
 	for _, k := range p.Hidden {
 		delete(p.Tags, k)
 	}
@@ -65,7 +78,7 @@ func public(p profile) profile {
 // language or wanting the same thing from the app is not shared taste.
 var tasteFields = []string{"artists", "songs", "albums", "movies", "shows", "directors", "actors", "genres", "film genres", "curious about"}
 
-func match(a, b profile, weights [5]float64) (int, []string) {
+func match(a, b profile, weights [3]float64) (int, []string) {
 	var hits, mine, theirs [3]float64
 	shared := []string{}
 	for _, k := range tasteFields {
@@ -98,8 +111,9 @@ func match(a, b profile, weights [5]float64) (int, []string) {
 	for i := range hits {
 		if mine[i] > 0 && theirs[i] > 0 {
 			// A long list does not bury what is shared the way a plain ratio would.
-			// The floor of two stops a nearly empty profile from matching perfectly.
-			score += weights[i] * hits[i] / math.Sqrt(max(mine[i], 2)*max(theirs[i], 2))
+			// The extra one holds back short lists: sharing both of two artists says
+			// less than sharing ten of ten.
+			score += weights[i] * hits[i] / (math.Sqrt(mine[i]*theirs[i]) + 1)
 			den += weights[i]
 		}
 	}

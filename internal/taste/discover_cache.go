@@ -84,7 +84,7 @@ func (d *discoverCache) find(ctx context.Context, uid string, r *http.Request) (
 		d.failed(err)
 		return nil, ""
 	}
-	key := hashed("page", uid, strings.ToLower(q.Get("country")), q.Get("after"), versions[0], versions[1])
+	key := hashed("page", uid, strings.Join(countries(q["country"]), "\x01"), q.Get("after"), versions[0], versions[1])
 	found, err := d.shelf.get(ctx, key)
 	if err != nil {
 		d.failed(err)
