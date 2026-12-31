@@ -14,6 +14,7 @@ import (
 	"time"
 
 	firebase "firebase.google.com/go"
+	"firebase.google.com/go/auth"
 	"github.com/gorilla/websocket"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
@@ -28,12 +29,14 @@ type identity struct {
 	recent bool
 }
 type api struct {
-	db                *mongo.Database
-	spotify           *spotifyClient
-	photos            photoStore
-	music             catalogue
-	clock             func() int64
-	verify            func(context.Context, string) (identity, error)
+	db      *mongo.Database
+	spotify *spotifyClient
+	photos  photoStore
+	music   catalogue
+	clock   func() int64
+	// verify checks a login here. confirm also asks Google whether it was
+	// cancelled, which takes a network call.
+	verify, confirm   func(context.Context, string) (identity, error)
 	logins            *signin.Logins
 	weights           [5]float64
 	mu                sync.Mutex
@@ -102,7 +105,7 @@ func newAPI(dsn string) (*api, error) {
 	if e != nil {
 		return nil, e
 	}
-	auth, e := app.Auth(ctx)
+	logins, e := app.Auth(ctx)
 	if e != nil {
 		return nil, e
 	}
@@ -132,18 +135,23 @@ func newAPI(dsn string) (*api, error) {
 		}
 	}
 	a.logins = signin.NewLogins(database)
-	a.verify = func(ctx context.Context, token string) (identity, error) {
+	a.verify = a.verifier(logins.VerifyIDToken)
+	a.confirm = a.verifier(logins.VerifyIDTokenAndCheckRevoked)
+	return a, nil
+}
+
+func (a *api) verifier(check func(context.Context, string) (*auth.Token, error)) func(context.Context, string) (identity, error) {
+	return func(ctx context.Context, token string) (identity, error) {
 		if signin.Own(token) {
 			uid, at, e := a.logins.Check(ctx, token)
 			return identity{uid, time.Since(at) < 5*time.Minute}, e
 		}
-		t, e := auth.VerifyIDTokenAndCheckRevoked(ctx, token)
+		t, e := check(ctx, token)
 		if e != nil || !signin.Allowed(t) {
 			return identity{}, denied
 		}
 		return identity{t.UID, time.Now().Unix()-t.AuthTime < 300}, nil
 	}
-	return a, nil
 }
 
 var invalid = errors.New("invalid")
@@ -174,7 +182,13 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), limited)
 	defer cancel()
-	user, e := a.verify(ctx, token)
+	verify := a.verify
+	if r.Method == http.MethodDelete && r.URL.Path == "/me" && a.confirm != nil {
+		// Deleting an account cannot be undone. Everything else accepts a
+		// cancelled Google login until its token expires, within an hour.
+		verify = a.confirm
+	}
+	user, e := verify(ctx, token)
 	if e != nil {
 		// A database that cannot answer has not refused anyone.
 		if signin.Own(token) && e != signin.ErrUnknown {
@@ -353,12 +367,17 @@ func (a *api) live(w http.ResponseWriter, r *http.Request, uid, token string) {
 	defer tick.Stop()
 	check := time.NewTicker(4 * time.Minute)
 	defer check.Stop()
+	// Nobody waits for this one, so it can ask Google.
+	verify := a.confirm
+	if verify == nil {
+		verify = a.verify
+	}
 	for {
 		select {
 		case <-done:
 			return
 		case <-check.C:
-			if _, e := a.verify(r.Context(), token); e != nil {
+			if _, e := verify(r.Context(), token); e != nil {
 				return
 			}
 		case <-tick.C:
