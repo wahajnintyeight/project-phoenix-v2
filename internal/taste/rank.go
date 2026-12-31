@@ -90,7 +90,7 @@ func countries(asked []string) []string {
 	return out
 }
 
-// ranked returns the best matches first, across the whole pool and not only
+// ranked returns the best matches first, across the whole pool and not just
 // within a page. me must have been through public.
 func (a *api) ranked(ctx context.Context, me profile, rels map[string]relation, exclude, from []string, after string) (page, error) {
 	out := page{People: []person{}}
