@@ -61,6 +61,7 @@ func (a *api) prepare(ctx context.Context) error {
 		"attachment_uploads": {{Keys: bson.D{{Key: "expires", Value: 1}}}, {Keys: bson.D{{Key: "file.key", Value: 1}}}},
 		"reports":            {{Keys: bson.D{{Key: "reporter", Value: 1}, {Key: "subject", Value: 1}}, Options: options.Index().SetUnique(true)}},
 		"push_jobs":          {{Keys: bson.D{{Key: "due", Value: 1}}}},
+		"undos":              {{Keys: bson.D{{Key: "expires", Value: 1}}, Options: options.Index().SetExpireAfterSeconds(0)}},
 		"rooms":              {{Keys: bson.D{{Key: "members.id", Value: 1}}}, {Keys: bson.D{{Key: "expires", Value: 1}}, Options: options.Index().SetExpireAfterSeconds(0)}},
 	} {
 		if name == "events" {
@@ -205,6 +206,9 @@ func (a *api) route(ctx context.Context, u identity, r *http.Request) (any, stri
 	case "GET /requests", "GET /blocked":
 		out, e := a.waiting(ctx, m.Data, rels, path == "GET /blocked")
 		return out, "", e
+	case "GET /undos":
+		_, left, e := a.readUndos(ctx, m.ID)
+		return left, "", e
 	case "GET /chats":
 		out, e := a.chats(ctx, m.Data, rels)
 		return out, "", e
@@ -231,7 +235,7 @@ func (a *api) erase(ctx context.Context, id string) error {
 	if err := a.removePhotos(ctx, filter{"owner": id}); err != nil {
 		return err
 	}
-	for name, f := range map[string]filter{"attachment_uploads": either(id, "owner", "peer"), "profiles": {"_id": id}, "actions": either(id, "actor", "peer"), "devices": {"owner": id}, "push_jobs": either(id, "owner", "sender"), "events": either(id, "sender", "peer"), "reports": either(id, "reporter", "subject")} {
+	for name, f := range map[string]filter{"attachment_uploads": either(id, "owner", "peer"), "profiles": {"_id": id}, "actions": either(id, "actor", "peer"), "devices": {"owner": id}, "undos": {"_id": id}, "push_jobs": either(id, "owner", "sender"), "events": either(id, "sender", "peer"), "reports": either(id, "reporter", "subject")} {
 		if _, err := a.c(name).DeleteMany(ctx, f); err != nil {
 			return err
 		}

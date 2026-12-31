@@ -65,8 +65,8 @@ func (a *api) act(ctx context.Context, id string, x action) (any, string, error)
 	}
 	v := rels[x.Peer]
 	if x.Kind == "undo" {
-		_, err = a.c("actions").DeleteOne(ctx, edge{id, x.Peer, "pass"})
-		return true, "", err
+		left, err := a.undo(ctx, id, x.Peer)
+		return left, "", err
 	}
 	if x.Kind == "unblock" {
 		// Only lifts this member's own block, and does not restore the connection.
