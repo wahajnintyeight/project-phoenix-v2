@@ -273,7 +273,7 @@ func (a *api) act(ctx context.Context, id string, x action) (any, string, error)
 	return true, peer.UID, err
 }
 
-func (a *api) history(ctx context.Context, id, peer, before string, export bool) ([]event, error) {
+func (a *api) history(ctx context.Context, id string, rels map[string]relation, peer, before string, export bool) ([]event, error) {
 	if peer != "" && !uuid.MatchString(peer) {
 		return nil, invalid
 	}
@@ -283,13 +283,9 @@ func (a *api) history(ctx context.Context, id, peer, before string, export bool)
 			f["peer"] = peer
 		}
 	} else {
-		rels, err := a.relations(ctx, id, peer)
-		if err != nil {
-			return nil, err
-		}
 		friends := []string{}
 		for other, r := range rels {
-			if r.friends() {
+			if r.friends() && (peer == "" || peer == other) {
 				friends = append(friends, other)
 			}
 		}

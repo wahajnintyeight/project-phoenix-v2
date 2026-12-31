@@ -27,6 +27,8 @@ type action struct {
 type person struct {
 	profile
 	Relation string
+	// A link to the main photo, only in lists. See addPhotos.
+	Photo string `json:",omitempty"`
 }
 type page struct {
 	People []person
@@ -99,8 +101,19 @@ func (a *api) route(ctx context.Context, u identity, r *http.Request) (any, stri
 		items, err := a.spotify.search(ctx, q, market)
 		return items, "", err
 	}
+	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/photos/") {
+		image, err := a.getPhoto(ctx, u.uid, strings.TrimPrefix(r.URL.Path, "/photos/"), r.URL.Query().Get("link") == "1")
+		return image, "", err
+	}
 	var m member
-	err := a.c("profiles").FindOne(ctx, filter{"uid": u.uid}).Decode(&m)
+	var rels map[string]relation
+	var err error
+	switch path {
+	case "GET /people", "GET /connections", "GET /requests", "GET /blocked", "GET /chats", "GET /events":
+		m, rels, err = a.loadRelations(ctx, u.uid)
+	default:
+		err = a.c("profiles").FindOne(ctx, filter{"uid": u.uid}).Decode(&m)
+	}
 	if err != nil && err != mongo.ErrNoDocuments {
 		return nil, "", err
 	}
@@ -154,10 +167,6 @@ func (a *api) route(ctx context.Context, u identity, r *http.Request) (any, stri
 		file, err := a.attachmentLink(ctx, m.ID, seq)
 		return file, "", err
 	}
-	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/photos/") {
-		image, err := a.getPhoto(ctx, m.ID, strings.TrimPrefix(r.URL.Path, "/photos/"), q.Get("link") == "1")
-		return image, "", err
-	}
 	switch path {
 	case "GET /spotify":
 		start, err := a.spotify.start(q.Get("state"))
@@ -187,16 +196,16 @@ func (a *api) route(ctx context.Context, u identity, r *http.Request) (any, stri
 		}
 		return true, "", err
 	case "GET /people", "GET /connections":
-		out, e := a.list(ctx, m.Data, r)
+		out, e := a.list(ctx, m.Data, rels, r)
 		return out, "", e
 	case "GET /requests", "GET /blocked":
-		out, e := a.waiting(ctx, m.Data, path == "GET /blocked")
+		out, e := a.waiting(ctx, m.Data, rels, path == "GET /blocked")
 		return out, "", e
 	case "GET /chats":
-		out, e := a.chats(ctx, m.Data)
+		out, e := a.chats(ctx, m.Data, rels)
 		return out, "", e
 	case "GET /events", "GET /export":
-		out, e := a.history(ctx, m.ID, q.Get("peer"), q.Get("before"), path == "GET /export")
+		out, e := a.history(ctx, m.ID, rels, q.Get("peer"), q.Get("before"), path == "GET /export")
 		return out, "", e
 	case "POST /action":
 		var x action
@@ -243,13 +252,41 @@ func (a *api) readRelations(ctx context.Context, id string, f filter) (map[strin
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close(ctx)
+	var edges []edge
+	if err = rows.All(ctx, &edges); err != nil {
+		return nil, err
+	}
+	return relate(id, edges), nil
+}
+
+// loadRelations reads a member and everyone they are connected to in one trip.
+func (a *api) loadRelations(ctx context.Context, uid string) (member, map[string]relation, error) {
+	from := a.c("actions").Name()
+	rows, err := a.c("profiles").Aggregate(ctx, []filter{
+		{"$match": filter{"uid": uid}},
+		{"$lookup": filter{"from": from, "localField": "_id", "foreignField": "actor", "as": "made"}},
+		{"$lookup": filter{"from": from, "localField": "_id", "foreignField": "peer", "as": "received"}},
+	})
+	if err != nil {
+		return member{}, nil, err
+	}
+	var found []struct {
+		Member         member `bson:",inline"`
+		Made, Received []edge
+	}
+	if err = rows.All(ctx, &found); err != nil {
+		return member{}, nil, err
+	}
+	if len(found) == 0 {
+		return member{}, nil, mongo.ErrNoDocuments
+	}
+	x := found[0]
+	return x.Member, relate(x.Member.ID, append(x.Made, x.Received...)), nil
+}
+
+func relate(id string, edges []edge) map[string]relation {
 	result := map[string]relation{}
-	for rows.Next(ctx) {
-		var e edge
-		if err = rows.Decode(&e); err != nil {
-			return nil, err
-		}
+	for _, e := range edges {
 		other := e.Peer
 		if e.Actor != id {
 			other = e.Actor
@@ -262,9 +299,9 @@ func (a *api) readRelations(ctx context.Context, id string, f filter) (map[strin
 		}
 		result[other] = r
 	}
-	return result, rows.Err()
+	return result
 }
-func (a *api) list(ctx context.Context, me profile, r *http.Request) (page, error) {
+func (a *api) list(ctx context.Context, me profile, rels map[string]relation, r *http.Request) (page, error) {
 	out := page{People: []person{}}
 	q := r.URL.Query()
 	after := q.Get("after")
@@ -272,10 +309,6 @@ func (a *api) list(ctx context.Context, me profile, r *http.Request) (page, erro
 		return out, invalid
 	}
 	me = public(me)
-	rels, err := a.relations(ctx, me.ID, "")
-	if err != nil {
-		return out, err
-	}
 	text := strings.TrimSpace(q.Get("q"))
 	exclude := []string{me.ID}
 	contacts := []string{}
@@ -322,6 +355,14 @@ func (a *api) list(ctx context.Context, me profile, r *http.Request) (page, erro
 		}
 		out.People = append(out.People, a.describe(me, m, rels[m.ID]))
 	}
+	if err = rows.Err(); err != nil {
+		return out, err
+	}
 	sort.SliceStable(out.People, func(i, j int) bool { return out.People[i].Score > out.People[j].Score })
-	return out, rows.Err()
+	shown := make([]*person, len(out.People))
+	for i := range out.People {
+		shown[i] = &out.People[i]
+	}
+	a.addPhotos(ctx, shown)
+	return out, nil
 }

@@ -60,6 +60,13 @@ func TestHotRequestDatabaseRounds(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	shot := strings.Repeat("a", 32)
+	if _, err := a.c("photos").InsertOne(ctx, photo{ID: shot, Owner: guest, JPEG: []byte("x")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.c("profiles").UpdateOne(ctx, filter{"_id": guest}, filter{"$set": filter{"data.photos": []string{shot}}}); err != nil {
+		t.Fatal(err)
+	}
 	run := func(name, method, path, body string, commands int64) {
 		t.Helper()
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
@@ -82,8 +89,10 @@ func TestHotRequestDatabaseRounds(t *testing.T) {
 	path := "/rooms/" + x.ID
 	run("steady poll", "GET", path, "", 4)
 	run("play", "POST", path+"/commands", `{"Command":"play","Version":1,"Nonce":"`+newID()+`"}`, 5)
-	run("inbox with unread messages", "GET", "/chats", "", 7)
-	run("history with two replies", "GET", "/events?peer="+guest, "", 4)
-	run("people", "GET", "/people", "", 3)
+	run("inbox with unread messages", "GET", "/chats", "", 6)
+	run("history with two replies", "GET", "/events?peer="+guest, "", 3)
+	run("people", "GET", "/people", "", 2)
 	run("profile", "GET", "/me", "", 1)
+	// Three at once, then whether these two may see each other.
+	run("photo", "GET", "/photos/"+shot+"?link=1", "", 4)
 }

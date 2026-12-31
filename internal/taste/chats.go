@@ -18,13 +18,9 @@ type chat struct {
 }
 
 // chats lists every friend, newest conversation first and silent ones last.
-func (a *api) chats(ctx context.Context, me profile) ([]chat, error) {
+func (a *api) chats(ctx context.Context, me profile, rels map[string]relation) ([]chat, error) {
 	out := []chat{}
 	me = public(me)
-	rels, err := a.relations(ctx, me.ID, "")
-	if err != nil {
-		return out, err
-	}
 	friends := []string{}
 	for id, r := range rels {
 		if r.friends() {
@@ -94,6 +90,11 @@ func (a *api) chats(ctx context.Context, me profile) ([]chat, error) {
 		}
 		return x.Last.Seq > y.Last.Seq
 	})
+	people := make([]*person, len(out))
+	for i := range out {
+		people[i] = &out[i].Person
+	}
+	a.addPhotos(ctx, people)
 	return out, nil
 }
 

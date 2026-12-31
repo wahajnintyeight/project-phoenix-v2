@@ -161,21 +161,30 @@ func (a *api) updatePhotos(ctx context.Context, p profile, r *http.Request) (pro
 
 // getPhoto returns a temporary link when the client accepts one and the image is
 // in the photo store. Otherwise it returns the image itself.
-func (a *api) getPhoto(ctx context.Context, viewer, id string, link bool) (map[string]string, error) {
+func (a *api) getPhoto(ctx context.Context, uid, id string, link bool) (map[string]string, error) {
 	if len(id) != 32 {
 		return nil, invalid
 	}
 	if _, err := hex.DecodeString(id); err != nil {
 		return nil, invalid
 	}
-	// Check membership against the current profile even for previously issued IDs.
-	var owner member
-	err := a.c("profiles").FindOne(ctx, filter{"data.photos": id}, options.FindOne().SetProjection(filter{"_id": 1, "data.visible": 1})).Decode(&owner)
-	if err != nil {
+	var viewer, owner member
+	var img photo
+	if err := readTogether(ctx, func() error {
+		return a.c("profiles").FindOne(ctx, filter{"uid": uid}, options.FindOne().SetProjection(filter{"_id": 1})).Decode(&viewer)
+	}, func() error {
+		// Check membership against the current profile even for previously issued IDs.
+		return a.c("profiles").FindOne(ctx, filter{"data.photos": id}, options.FindOne().SetProjection(filter{"_id": 1, "data.visible": 1})).Decode(&owner)
+	}, func() error {
+		return a.c("photos").FindOne(ctx, filter{"_id": id}).Decode(&img)
+	}); err != nil {
 		return nil, err
 	}
-	if owner.ID != viewer {
-		relationships, err := a.relations(ctx, viewer, owner.ID)
+	if img.Owner != owner.ID {
+		return nil, mongo.ErrNoDocuments
+	}
+	if owner.ID != viewer.ID {
+		relationships, err := a.relations(ctx, viewer.ID, owner.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -183,10 +192,6 @@ func (a *api) getPhoto(ctx context.Context, viewer, id string, link bool) (map[s
 		if relation.blocked() || (!owner.Data.Visible && !relation.friends()) {
 			return nil, mongo.ErrNoDocuments
 		}
-	}
-	var img photo
-	if err = a.c("photos").FindOne(ctx, filter{"_id": id, "owner": owner.ID}).Decode(&img); err != nil {
-		return nil, err
 	}
 	if link && img.Key != "" && a.photos != nil {
 		url, err := a.photos.Link(ctx, img.Key, linkTTL)
@@ -200,4 +205,67 @@ func (a *api) getPhoto(ctx context.Context, viewer, id string, link bool) (map[s
 		return nil, err
 	}
 	return map[string]string{"JPEG": base64.StdEncoding.EncodeToString(data)}, nil
+}
+
+// addPhotos links the main photo of people in a list, so the app need not ask
+// for each one. Anyone left out here is still served by getPhoto.
+func (a *api) addPhotos(ctx context.Context, people []*person) {
+	if a.photos == nil {
+		return
+	}
+	shown := map[string]*person{}
+	ids := []string{}
+	for _, p := range people {
+		// The same people may see it as in getPhoto. Blocked ones have no photos.
+		if len(p.Photos) > 0 && (p.Visible || p.Relation == "friends") {
+			shown[p.Photos[0]] = p
+			ids = append(ids, p.Photos[0])
+		}
+	}
+	keys, err := a.photoKeys(ctx, ids)
+	if err != nil {
+		return
+	}
+	for id, key := range keys {
+		if url, err := a.photos.Link(ctx, key, linkTTL); err == nil {
+			shown[id].Photo = url
+		}
+	}
+}
+
+// photoKeys finds where photos are stored. That never changes once a photo is
+// in the store, so it is remembered. Photos still in MongoDB are left out.
+func (a *api) photoKeys(ctx context.Context, ids []string) (map[string]string, error) {
+	keys := map[string]string{}
+	missing := []string{}
+	a.mu.Lock()
+	for _, id := range ids {
+		if key := a.stored[id]; key != "" {
+			keys[id] = key
+		} else {
+			missing = append(missing, id)
+		}
+	}
+	a.mu.Unlock()
+	if len(missing) == 0 {
+		return keys, nil
+	}
+	rows, err := a.c("photos").Find(ctx, filter{"_id": filter{"$in": missing}, "key": filter{"$gt": ""}}, options.Find().SetProjection(filter{"key": 1}))
+	if err != nil {
+		return nil, err
+	}
+	var found []photo
+	if err = rows.All(ctx, &found); err != nil {
+		return nil, err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.stored == nil || len(a.stored) > 20000 {
+		a.stored = map[string]string{}
+	}
+	for _, p := range found {
+		keys[p.ID] = p.Key
+		a.stored[p.ID] = p.Key
+	}
+	return keys, nil
 }

@@ -45,6 +45,7 @@ type api struct {
 	watchers          map[string]map[held]bool
 	counts            map[string]int
 	minute            int64
+	stored            map[string]string
 	indexMu           sync.Mutex
 	prepared          bool
 	notices           chan chatNotice
