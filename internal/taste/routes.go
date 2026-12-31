@@ -196,6 +196,10 @@ func (a *api) route(ctx context.Context, u identity, r *http.Request) (any, stri
 		}
 		return true, "", err
 	case "GET /people", "GET /connections":
+		// Slows down anyone guessing usernames.
+		if q.Get("q") != "" && !a.allow("find:"+u.uid, 30) {
+			return nil, "", tooManyRequests
+		}
 		out, e := a.list(ctx, m.Data, rels, r)
 		return out, "", e
 	case "GET /requests", "GET /blocked":
@@ -314,7 +318,7 @@ func (a *api) list(ctx context.Context, me profile, rels map[string]relation, r 
 	contacts := []string{}
 	friends := []string{}
 	for id, v := range rels {
-		// A search also finds friends and people already asked or passed.
+		// A username also finds friends and people already asked or passed.
 		if v.blocked() || text == "" && v.out != "" {
 			exclude = append(exclude, id)
 		}
@@ -329,14 +333,18 @@ func (a *api) list(ctx context.Context, me profile, rels map[string]relation, r 
 	if r.URL.Path == "/connections" {
 		f = filter{"_id": filter{"$gt": after, "$in": contacts}, "$or": []filter{{"data.visible": true}, {"_id": filter{"$in": friends}}}}
 	} else {
-		if country := q.Get("country"); country != "" {
-			f["country"] = strings.ToLower(country)
+		if utf8.RuneCountInString(text) > 80 {
+			return out, invalid
 		}
 		if text != "" {
-			if utf8.RuneCountInString(text) > 80 {
-				return out, invalid
+			// Only a whole username finds someone, wherever they live.
+			name := strings.ToLower(strings.TrimPrefix(text, "@"))
+			if !handle.MatchString(name) {
+				return out, nil
 			}
-			f["$or"] = searchFilter(text)
+			f["data.handle"] = name
+		} else if country := q.Get("country"); country != "" {
+			f["country"] = strings.ToLower(country)
 		}
 	}
 	rows, err := a.c("profiles").Find(ctx, f, options.Find().SetSort(bson.D{{Key: "_id", Value: 1}}).SetLimit(31))

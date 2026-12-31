@@ -50,6 +50,7 @@ type api struct {
 	prepared          bool
 	notices           chan chatNotice
 	publishChatChange func(string, string)
+	discover          *discoverCache
 }
 
 func Mount(next http.Handler, prefix string) http.Handler {
@@ -117,6 +118,7 @@ func newAPI(dsn string) (*api, error) {
 	database := pool.Client.Database(os.Getenv("MONGO_DB_NAME"))
 	a := &api{db: database, notices: make(chan chatNotice, 128), spotify: newSpotifyClient(), music: newMusicService(), weights: [5]float64{35, 35, 15, 10, 5}}
 	a.publishChatChange = publishChatChange
+	a.discover = newDiscoverCache()
 	go a.chatNoticeLoop()
 	if store, _, e := aws.NewS3ServiceFromEnv(); e == nil {
 		a.photos = store
@@ -251,7 +253,12 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if listening(r.URL.Path) {
 		result, e = a.listen(ctx, user, r)
 	} else if r.Method == "GET" || r.URL.Path == "/spotify" {
-		result, peer, e = a.route(ctx, user, r)
+		page, key := a.discover.find(ctx, user.uid, r)
+		if page != nil {
+			result = page
+		} else if result, peer, e = a.route(ctx, user, r); e == nil {
+			a.discover.keep(ctx, key, result)
+		}
 	} else {
 		data, err := io.ReadAll(r.Body)
 		if err != nil {
@@ -310,6 +317,8 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method != "GET" {
+		// Before anyone is told to refetch.
+		a.discover.changed(r, notice.Kind, user.uid, peer)
 		switch notice.Kind {
 		case "message", "read", "message-reaction", "message-delete", "block", "pass":
 			a.queueChatNotice(user.uid, notice.Peer)

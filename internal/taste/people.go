@@ -2,9 +2,7 @@ package taste
 
 import (
 	"context"
-	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/mongo/options"
-	"regexp"
 )
 
 // describe is what one member may see of another. Pass the viewer through
@@ -21,19 +19,6 @@ func (a *api) describe(me profile, m member, v relation) person {
 		rel = "incoming"
 	}
 	return person{profile: p, Relation: rel}
-}
-
-// searchFilter finds text in names, usernames and shared picks. A list its
-// owner hides must not match, or searching would reveal what is in it.
-func searchFilter(text string) []filter {
-	has := primitive.Regex{Pattern: regexp.QuoteMeta(text), Options: "i"}
-	found := []filter{{"data.name": has}, {"data.handle": has}}
-	for k, group := range fields {
-		if group >= 0 {
-			found = append(found, filter{"data.tags." + k: has, "data.hidden": filter{"$ne": k}})
-		}
-	}
-	return found
 }
 
 // waiting lists the people who asked to connect, or the ones this member has

@@ -33,12 +33,13 @@ func TestSearchRequestsAndUnblock(t *testing.T) {
 			t.Fatalf("%q: got %q want %q", q, names(got.People), want)
 		}
 	}
-	// Moe hides artists, so Noir only finds Tala's genre.
-	search("noir", "tala:new")
-	search("MOE", "moe:new")
+	// Only a whole username finds someone. Taste and parts of names do not.
+	search("noir", "")
+	search("tal", "")
 	search("secret film", "")
-	// Text is matched as written, not as a pattern.
 	search(".*", "")
+	search("MOE", "moe:new")
+	search(" @moe", "moe:new")
 	h.call("ari", "GET", "/people?q="+strings.Repeat("x", 81), nil, 400)
 
 	list := func(who, path, want string) string {
@@ -62,7 +63,7 @@ func TestSearchRequestsAndUnblock(t *testing.T) {
 	list("tala", "/requests", "")
 	act("ari", tala.ID, "connect", 200)
 	list("ari", "/requests", "moe:incoming")
-	// Friends can still be found by name.
+	// Friends can still be found by username.
 	search("tala", "tala:friends")
 
 	act("ari", tala.ID, "block", 200)
