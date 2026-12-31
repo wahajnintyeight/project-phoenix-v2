@@ -19,7 +19,6 @@ func TestInitialConnectionFailureKeepsClientAndRecovers(t *testing.T) {
 	port := listener.Addr().(*net.TCPAddr).Port
 	listener.Close()
 
-	t.Setenv("DISABLE_REDIS", "false")
 	t.Setenv("REDIS_HOST", "127.0.0.1")
 	t.Setenv("REDIS_PORT", strconv.Itoa(port))
 	t.Setenv("REDIS_USER", "")

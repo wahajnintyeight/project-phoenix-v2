@@ -26,8 +26,13 @@ func TestMemberSignIn(t *testing.T) {
 	if !strings.HasPrefix(uri, "mongodb://127.0.0.1:") {
 		t.Skip("set SOCIAL_TEST_MONGO to a local database")
 	}
+	// Sessions are kept in Redis, so signing in needs one too.
+	redisPort, local := strings.CutPrefix(os.Getenv("SOCIAL_TEST_REDIS"), "127.0.0.1:")
+	if !local {
+		t.Skip("set SOCIAL_TEST_REDIS to a local Redis, such as 127.0.0.1:6379")
+	}
 	name := fmt.Sprintf("test_signin_%d", time.Now().UnixNano())
-	for k, v := range map[string]string{"MONGO_URI": uri, "MONGO_DB_NAME": name, "DISABLE_REDIS": "true", "JWT_KEY": "test", "SENTRY_DSN": ""} {
+	for k, v := range map[string]string{"MONGO_URI": uri, "MONGO_DB_NAME": name, "REDIS_HOST": "127.0.0.1", "REDIS_PORT": redisPort, "REDIS_USER": "", "REDIS_PASSWORD": "", "JWT_KEY": "test", "SENTRY_DSN": ""} {
 		t.Setenv(k, v)
 	}
 	ctx := context.Background()

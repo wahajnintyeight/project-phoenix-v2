@@ -21,10 +21,6 @@ type Redis struct {
 var redisObj = &Redis{}
 
 func GetInstance() *Redis {
-	isRedisDisabled := os.Getenv("DISABLE_REDIS")
-	if isRedisDisabled == "true" {
-		return nil
-	}
 	redisObj.once.Do(func() {
 		log.Println("Initializing Redis")
 		godotenv.Load()
