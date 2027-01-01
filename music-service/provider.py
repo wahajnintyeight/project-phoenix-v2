@@ -18,6 +18,8 @@ class Provider(ABC):
     def artist(self, ident): ...
     @abstractmethod
     def track(self, ident): ...
+    @abstractmethod
+    def chart(self, country): ...
 
 
 class YTProvider(Provider):
@@ -49,7 +51,13 @@ class YTProvider(Provider):
             return [music(x, kind) for x in (data.get(name) or {}).get("results", [])]
         return {"ID": ident, "Name": data.get("name") or "", "Artwork": artwork(data),
                 "About": data.get("description") or "", "Songs": section("songs", "song"),
-                "Albums": section("albums", "album"), "Singles": section("singles", "album"), "Partial": True}
+                "Albums": section("albums", "album"), "Singles": section("singles", "album"),
+                "Related": section("related", "artist"), "Partial": True}
+
+    def chart(self, country):
+        # A country without its own chart gets the global one.
+        rows = self.yt.get_charts(country).get("artists") or []
+        return {"Items": [music(x, "artist") for x in rows], "More": False}
 
     def track(self, ident):
         rows = self.yt.get_watch_playlist(ident, limit=1).get("tracks") or []

@@ -20,6 +20,8 @@ type profile struct {
 	Captions                                          map[string]string
 	// Private. Missing until the member saves some.
 	Preferences *preferences `json:",omitempty" bson:",omitempty"`
+	// Covers and makers for the artists, songs and albums in Tags.
+	Music []musicPick `json:",omitempty" bson:",omitempty"`
 }
 
 // preferences are who a member wants to see in Discover.
@@ -68,6 +70,9 @@ func public(p profile) profile {
 	for _, k := range p.Hidden {
 		delete(p.Tags, k)
 	}
+	if p.Music != nil {
+		p.Music = tidyPicks(p.Music, p.Tags)
+	}
 	p.Hidden = nil
 	delete(p.Tags, "watched")
 	delete(p.Tags, "watchlist")
@@ -83,6 +88,7 @@ var tasteFields = []string{"artists", "songs", "albums", "genres", "movies", "sh
 func match(a, b profile, rare rarity) (int, []string) {
 	var hits, mine, theirs float64
 	shared := []string{}
+	madeA, madeB := makers(a), makers(b)
 	for _, k := range tasteFields {
 		// Only music counts towards the score.
 		music := fields[k] == 0
@@ -109,7 +115,8 @@ func match(a, b profile, rare rarity) (int, []string) {
 			if music {
 				theirs += worth * rare.of(k, s)
 			}
-			if set[s] {
+			key := [2]string{k, s}
+			if set[s] && sameMaker(madeA[key], madeB[key]) {
 				shared = append(shared, v)
 				if music {
 					hits += worth * rare.of(k, s)

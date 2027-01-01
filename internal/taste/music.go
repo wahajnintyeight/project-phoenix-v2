@@ -46,7 +46,9 @@ type musicAlbum struct {
 type musicArtist struct {
 	ID, Name, Artwork, About string
 	Songs, Albums, Singles   []music
-	Partial                  bool
+	// Similar artists.
+	Related []music
+	Partial bool
 }
 
 // catalogue keeps rooms apart from whoever supplies the music data.
@@ -55,8 +57,11 @@ type catalogue interface {
 	album(ctx context.Context, id string) (musicAlbum, error)
 	artist(ctx context.Context, id string) (musicArtist, error)
 	track(ctx context.Context, id string) (music, error)
+	// chart lists the artists most played in a country, or ZZ for everywhere.
+	chart(ctx context.Context, country string) (musicPage, error)
 }
 
+var countryCode = regexp.MustCompile("^[A-Z]{2}$")
 var musicID = regexp.MustCompile("^[A-Za-z0-9_-]{1,128}$")
 var videoID = regexp.MustCompile("^[A-Za-z0-9_-]{11}$")
 
@@ -148,12 +153,19 @@ func (s *musicService) album(ctx context.Context, id string) (musicAlbum, error)
 func (s *musicService) artist(ctx context.Context, id string) (musicArtist, error) {
 	out := musicArtist{}
 	err := s.get(ctx, "/artists/"+id, &out)
-	out.Songs, out.Albums, out.Singles = listed(out.Songs), listed(out.Albums), listed(out.Singles)
+	out.Songs, out.Albums, out.Singles, out.Related = listed(out.Songs), listed(out.Albums), listed(out.Singles), listed(out.Related)
 	return out, err
 }
 func (s *musicService) track(ctx context.Context, id string) (music, error) {
 	out := music{}
 	err := s.get(ctx, "/tracks/"+id, &out)
+	return out, err
+}
+
+func (s *musicService) chart(ctx context.Context, country string) (musicPage, error) {
+	out := musicPage{}
+	err := s.get(ctx, "/charts?country="+country, &out)
+	out.Items = listed(out.Items)
 	return out, err
 }
 
@@ -188,6 +200,16 @@ func (a *api) browse(ctx context.Context, u identity, r *http.Request) (any, err
 			return nil, invalid
 		}
 		return a.music.search(ctx, text, kind, limit)
+	}
+	if r.URL.Path == "/music/charts" {
+		country := r.URL.Query().Get("country")
+		if country == "" {
+			country = "ZZ"
+		}
+		if !countryCode.MatchString(country) {
+			return nil, invalid
+		}
+		return a.music.chart(ctx, country)
 	}
 	if id, ok := strings.CutPrefix(r.URL.Path, "/music/albums/"); ok && musicID.MatchString(id) {
 		return a.music.album(ctx, id)

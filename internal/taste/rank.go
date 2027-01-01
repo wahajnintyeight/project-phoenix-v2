@@ -99,7 +99,7 @@ func (a *api) ranked(ctx context.Context, me profile, rels map[string]relation, 
 		return out, invalid
 	}
 	span := filter{"$gt": at.from, "$nin": exclude}
-	find := options.Find().SetSort(bson.D{{Key: "_id", Value: 1}}).SetProjection(filter{"data.tags": 1, "data.hidden": 1})
+	find := options.Find().SetSort(bson.D{{Key: "_id", Value: 1}}).SetProjection(filter{"data.tags": 1, "data.hidden": 1, "data.music.kind": 1, "data.music.id": 1, "data.music.name": 1, "data.music.by": 1})
 	if at.to != "" {
 		span["$lte"] = at.to
 	} else if at.id == "" {

@@ -29,6 +29,10 @@ func (c *testCatalogue) album(_ context.Context, id string) (musicAlbum, error) 
 	gone.Playable = false
 	return musicAlbum{ID: id, Tracks: []music{song(6, 100), gone, song(7, 100)}}, nil
 }
+func (c *testCatalogue) chart(_ context.Context, country string) (musicPage, error) {
+	return musicPage{Items: []music{{ID: "UC1", Type: "artist", Title: country}}}, nil
+}
+
 func (c *testCatalogue) artist(_ context.Context, id string) (musicArtist, error) {
 	return musicArtist{ID: id}, nil
 }

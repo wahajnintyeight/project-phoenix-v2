@@ -229,6 +229,9 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	limit := int64(32768)
+	if r.Method == http.MethodPut && r.URL.Path == "/me" {
+		limit = 131072 // full lists of picks, each with a cover
+	}
 	if r.Method == http.MethodPost && r.URL.Path == "/photos" {
 		limit = 1400000 // 1 MiB JPEG encoded as base64 plus the JSON envelope
 		if !a.allow("upload:"+user.uid, 20) {

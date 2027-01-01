@@ -16,6 +16,7 @@ inflight = {}
 semaphore = asyncio.Semaphore(4)
 # How long a caller waits, in seconds. The gateway gives up just after.
 PATIENCE = 10
+COUNTRY = re.compile(r"^[A-Z]{2}$")
 ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 
@@ -66,6 +67,14 @@ async def search(q: str = Query(min_length=1, max_length=100), type: str = "song
     if type not in ("songs", "albums", "artists") or not q.strip():
         raise HTTPException(400)
     return await fetch(("search", q, type, limit), 3600, lambda: provider.search(q, type, limit))
+
+
+# The artists people in a country listen to most. ZZ is the whole world.
+@app.get("/charts")
+async def chart(country: str = "ZZ"):
+    if not COUNTRY.fullmatch(country):
+        raise HTTPException(400)
+    return await fetch(("chart", country), 21600, lambda: provider.chart(country))
 
 
 async def detail(kind, ident):

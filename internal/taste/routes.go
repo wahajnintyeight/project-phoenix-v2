@@ -144,6 +144,11 @@ func (a *api) route(ctx context.Context, u identity, r *http.Request) (any, stri
 		if p.Preferences == nil {
 			p.Preferences = m.Data.Preferences
 		}
+		// Apps that do not know about covers leave them out.
+		if p.Music == nil {
+			p.Music = m.Data.Music
+		}
+		p.Music = tidyPicks(p.Music, p.Tags)
 		if p.Widgets == nil {
 			p.Widgets = []widget{}
 		}

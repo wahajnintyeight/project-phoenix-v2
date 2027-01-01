@@ -24,7 +24,7 @@ class Fake:
         self.calls += 1
         return self.answer()
 
-    album = artist = track
+    album = artist = chart = track
 
     def search(self, query, kind, limit):
         self.calls += 1
@@ -81,7 +81,8 @@ def test_normalisation_survives_missing_fields():
 def test_requests_are_checked(client, monkeypatch):
     fake = use(monkeypatch)
     for path in ("/tracks/short", "/tracks/abc%2Fdefghij", "/albums/a.b", "/search", "/search?q=%20", "/search?q=x&type=videos",
-                 "/search?q=x&limit=0", "/search?q=x&limit=41", "/search?q=" + "x" * 101):
+                 "/search?q=x&limit=0", "/search?q=x&limit=41", "/search?q=" + "x" * 101,
+                 "/charts?country=pk", "/charts?country=PAK", "/charts?country="):
         assert client.get(path).status_code in (400, 404), path
     assert fake.calls == 0
 
@@ -135,7 +136,20 @@ def test_a_slow_provider_does_not_hold_the_caller(client, monkeypatch):
     assert client.get("/tracks/" + SONG).status_code == 200
 
 
+def test_charts_are_kept_apart_by_country(client, monkeypatch):
+    fake = use(monkeypatch)
+    for path in ("/charts", "/charts?country=PK", "/charts?country=ZZ", "/charts?country=PK"):
+        assert client.get(path).status_code == 200
+    assert fake.calls == 2
+
+
 class FakeYT:
+    def get_artist(self, ident):
+        return {"name": "Band", "related": {"results": [{"title": "Alike", "browseId": "UC1", "thumbnails": [{"url": "https://x/y=w60-h60-l90"}]}]}}
+
+    def get_charts(self, country):
+        return {"countries": {}, "artists": [{"title": "Star of " + country, "browseId": "UC2", "rank": "1"}]}
+
     def get_album(self, ident):
         return {"title": "Record", "artists": [{"id": "a", "name": "Band"}], "thumbnails": [{"url": "https://x/y=w60-h60-l90"}],
                 "tracks": [{"videoId": SONG, "title": "One", "duration_seconds": 5}, {"videoId": None, "title": "Gone"}]}
@@ -152,5 +166,9 @@ def test_provider():
     assert one["Artwork"].startswith("https://x/y=w600-h600")
     assert one["Playable"] and not gone["Playable"]
     assert yt.track(SONG)["Duration"] == 239
+    alike = yt.artist("band")["Related"][0]
+    assert (alike["ID"], alike["Type"], alike["Title"]) == ("UC1", "artist", "Alike") and "=w600" in alike["Artwork"]
+    star = yt.chart("PK")["Items"][0]
+    assert (star["ID"], star["Type"], star["Title"]) == ("UC2", "artist", "Star of PK")
     with pytest.raises(NotFound):
         yt.track("zzzzzzzzzzz")
