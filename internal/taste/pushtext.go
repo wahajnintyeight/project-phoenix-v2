@@ -23,6 +23,18 @@ func preview(s string) string {
 	return s
 }
 
+// bothLike names up to two picks that both members show publicly.
+func bothLike(a, b profile) string {
+	_, shared := match(public(a), public(b), nil)
+	switch len(shared) {
+	case 0:
+		return ""
+	case 1:
+		return " You both like " + preview(shared[0]) + "."
+	}
+	return " You both like " + preview(shared[0]) + " and " + preview(shared[1]) + "."
+}
+
 // pushText says who did what. An empty title means there is nothing left to
 // announce, such as a request from someone who has since hidden their profile.
 // The text is read at delivery, so the queue never holds a copy of a message.
@@ -41,16 +53,9 @@ func (a *api) pushText(ctx context.Context, job pushJob) (title, body string, er
 		if !from.Data.Visible {
 			return "", "", nil
 		}
-		body = "Wants to connect with you."
-		// Only taste that both sides show publicly.
-		if _, shared := match(public(to.Data), public(from.Data), a.picks(ctx)); len(shared) > 1 {
-			body += " You both like " + preview(shared[0]) + " and " + preview(shared[1]) + "."
-		} else if len(shared) == 1 {
-			body += " You both like " + preview(shared[0]) + "."
-		}
-		return title, body, nil
+		return title, "Wants to connect with you." + bothLike(to.Data, from.Data), nil
 	case "friends":
-		return title, "Accepted your request. You can chat now.", nil
+		return title, "It’s a match!" + bothLike(to.Data, from.Data), nil
 	}
 	var e event
 	err = a.c("events").FindOne(ctx, filter{"seq": job.Seq, "sender": job.Sender, "peer": job.Owner}).Decode(&e)

@@ -17,6 +17,22 @@ func TestPreview(t *testing.T) {
 	}
 }
 
+func TestBothLike(t *testing.T) {
+	likes := func(hidden []string, artists ...string) profile {
+		return profile{Hidden: hidden, Tags: map[string][]string{"artists": artists}}
+	}
+	if got := bothLike(likes(nil, "A", "B", "C"), likes(nil, "c", "b", "a")); got != " You both like c and b." {
+		t.Fatal(got)
+	}
+	if got := bothLike(likes(nil, "A"), likes(nil, "A", "B")); got != " You both like A." {
+		t.Fatal(got)
+	}
+	// Hidden taste stays hidden, on either side.
+	if got := bothLike(likes([]string{"artists"}, "A"), likes(nil, "A")) + bothLike(likes(nil, "A"), likes([]string{"artists"}, "A")); got != "" {
+		t.Fatal(got)
+	}
+}
+
 func TestPushText(t *testing.T) {
 	h := newSwapHarness(t)
 	sent := []string{}
@@ -59,7 +75,7 @@ func TestPushText(t *testing.T) {
 	act("ari", tala, "connect", "", "")
 	expect("ari: Wants to connect with you. You both like Heat and Arrival.")
 	act("tala", ari, "connect", "", "")
-	expect("tala: Accepted your request. You can chat now.")
+	expect("tala: It’s a match! You both like Heat and Arrival.")
 	act("ari", tala, "message", "Free\ntonight?", "")
 	expect("ari: Free tonight?")
 	act("ari", tala, "invite", "Movies", room)
