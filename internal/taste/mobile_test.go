@@ -45,7 +45,7 @@ func TestMobileUI(t *testing.T) {
 func runMobileUI(t *testing.T, root, platform string) {
 	db := testDatabase(t)
 	testUser := regexp.MustCompile("^qa[0-9]{2}$")
-	a := &api{db: db, weights: [3]float64{35, 35, 15}, verify: func(_ context.Context, s string) (identity, error) {
+	a := &api{db: db, verify: func(_ context.Context, s string) (identity, error) {
 		if !testUser.MatchString(s) {
 			return identity{}, denied
 		}

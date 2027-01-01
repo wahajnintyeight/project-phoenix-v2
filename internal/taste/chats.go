@@ -78,9 +78,10 @@ func (a *api) chats(ctx context.Context, me profile, rels map[string]relation) (
 		l := &latest[i]
 		found[l.ID] = chat{Last: &l.Last, Unread: counts[i]}
 	}
+	rare := a.picks(ctx)
 	for _, m := range members {
 		row := found[m.ID]
-		row.Person = a.describe(me, m, rels[m.ID])
+		row.Person = describe(me, m, rels[m.ID], rare)
 		out = append(out, row)
 	}
 	sort.SliceStable(out, func(i, j int) bool {

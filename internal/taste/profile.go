@@ -74,51 +74,56 @@ func public(p profile) profile {
 	return p
 }
 
-// tasteFields count towards a match, the most telling first. Speaking the same
-// language or wanting the same thing from the app is not shared taste.
-var tasteFields = []string{"artists", "songs", "albums", "movies", "shows", "directors", "actors", "genres", "film genres", "curious about"}
+// tasteFields are what two members can share, music first.
+var tasteFields = []string{"artists", "songs", "albums", "genres", "movies", "shows", "directors", "actors", "film genres", "curious about"}
 
-func match(a, b profile, weights [3]float64) (int, []string) {
-	var hits, mine, theirs [3]float64
+// match scores how close two members' music taste is, from 0 to 100, and lists
+// everything they both picked. rare says how telling each pick is; without it
+// all picks count the same.
+func match(a, b profile, rare rarity) (int, []string) {
+	var hits, mine, theirs float64
 	shared := []string{}
 	for _, k := range tasteFields {
-		x, y, i := a.Tags[k], b.Tags[k], fields[k]
-		// Plenty of people like Drama. Far fewer like the same director.
+		// Only music counts towards the score.
+		music := fields[k] == 0
+		// Plenty of people like Pop. Far fewer like the same artist.
 		worth := 1.0
-		if k == "genres" || k == "film genres" || k == "curious about" {
+		if k == "genres" {
 			worth = 1.0 / 3
 		}
 		set := map[string]bool{}
-		for _, v := range x {
-			set[strings.ToLower(strings.TrimSpace(v))] = true
+		for _, v := range a.Tags[k] {
+			s := normal(v)
+			if !set[s] && music {
+				mine += worth * rare.of(k, s)
+			}
+			set[s] = true
 		}
 		seen := map[string]bool{}
-		for _, v := range y {
-			s := strings.ToLower(strings.TrimSpace(v))
+		for _, v := range b.Tags[k] {
+			s := normal(v)
 			if seen[s] {
 				continue
 			}
 			seen[s] = true
+			if music {
+				theirs += worth * rare.of(k, s)
+			}
 			if set[s] {
-				hits[i] += worth
 				shared = append(shared, v)
+				if music {
+					hits += worth * rare.of(k, s)
+				}
 			}
 		}
-		mine[i] += worth * float64(len(set))
-		theirs[i] += worth * float64(len(seen))
 	}
-	var score, den float64
-	for i := range hits {
-		if mine[i] > 0 && theirs[i] > 0 {
-			// A long list does not bury what is shared the way a plain ratio would.
-			// The extra one holds back short lists: sharing both of two artists says
-			// less than sharing ten of ten.
-			score += weights[i] * hits[i] / (math.Sqrt(mine[i]*theirs[i]) + 1)
-			den += weights[i]
-		}
-	}
-	if den == 0 {
+	if mine == 0 || theirs == 0 {
 		return 0, shared
 	}
-	return int(math.Round(100 * score / den)), shared
+	// A long list does not bury what is shared the way a plain ratio would.
+	// The extra one holds back short lists: sharing both of two artists says
+	// less than sharing ten of ten.
+	return int(math.Round(100 * hits / (math.Sqrt(mine*theirs) + 1))), shared
 }
+
+func normal(s string) string { return strings.ToLower(strings.TrimSpace(s)) }

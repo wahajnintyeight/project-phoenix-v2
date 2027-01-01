@@ -7,9 +7,9 @@ import (
 
 // describe is what one member may see of another. Pass the viewer through
 // public first, so taste they hide does not count as shared.
-func (a *api) describe(me profile, m member, v relation) person {
+func describe(me profile, m member, v relation, rare rarity) person {
 	p := public(m.Data)
-	p.Score, p.Shared = match(me, p, a.weights)
+	p.Score, p.Shared = match(me, p, rare)
 	rel := "new"
 	if v.friends() {
 		rel = "friends"
@@ -44,11 +44,12 @@ func (a *api) waiting(ctx context.Context, me profile, rels map[string]relation,
 	if err = rows.All(ctx, &members); err != nil {
 		return out, err
 	}
+	rare := a.picks(ctx)
 	for _, m := range members {
 		if blocked {
 			out = append(out, person{profile: profile{ID: m.ID, Name: m.Data.Name, Handle: m.Data.Handle}, Relation: "blocked"})
 		} else {
-			out = append(out, a.describe(me, m, rels[m.ID]))
+			out = append(out, describe(me, m, rels[m.ID], rare))
 		}
 	}
 	shown := make([]*person, len(out))

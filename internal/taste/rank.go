@@ -122,9 +122,10 @@ func (a *api) ranked(ctx context.Context, me profile, rels map[string]relation, 
 		pool = pool[:poolSize]
 		at.to = pool[poolSize-1].ID
 	}
+	rare := a.picks(ctx)
 	scored := make([]ranking, len(pool))
 	for i, m := range pool {
-		score, _ := match(me, public(m.Data), a.weights)
+		score, _ := match(me, public(m.Data), rare)
 		scored[i] = ranking{m.ID, score}
 	}
 	order, next := pick(scored, at)
@@ -152,7 +153,7 @@ func (a *api) ranked(ctx context.Context, me profile, rels map[string]relation, 
 	shown := []*person{}
 	for _, id := range ids {
 		if m, ok := byID[id]; ok {
-			out.People = append(out.People, a.describe(me, m, rels[id]))
+			out.People = append(out.People, describe(me, m, rels[id], rare))
 		}
 	}
 	for i := range out.People {

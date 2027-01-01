@@ -360,6 +360,7 @@ func (a *api) list(ctx context.Context, me profile, rels map[string]relation, r 
 		return out, err
 	}
 	defer rows.Close(ctx)
+	rare := a.picks(ctx)
 	for rows.Next(ctx) {
 		if len(out.People) == 30 {
 			out.Next = out.People[29].ID
@@ -369,7 +370,7 @@ func (a *api) list(ctx context.Context, me profile, rels map[string]relation, r 
 		if err = rows.Decode(&m); err != nil {
 			return out, err
 		}
-		out.People = append(out.People, a.describe(me, m, rels[m.ID]))
+		out.People = append(out.People, describe(me, m, rels[m.ID], rare))
 	}
 	if err = rows.Err(); err != nil {
 		return out, err

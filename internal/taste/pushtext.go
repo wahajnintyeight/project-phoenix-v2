@@ -43,7 +43,7 @@ func (a *api) pushText(ctx context.Context, job pushJob) (title, body string, er
 		}
 		body = "Wants to connect with you."
 		// Only taste that both sides show publicly.
-		if _, shared := match(public(to.Data), public(from.Data), a.weights); len(shared) > 1 {
+		if _, shared := match(public(to.Data), public(from.Data), a.picks(ctx)); len(shared) > 1 {
 			body += " You both like " + preview(shared[0]) + " and " + preview(shared[1]) + "."
 		} else if len(shared) == 1 {
 			body += " You both like " + preview(shared[0]) + "."

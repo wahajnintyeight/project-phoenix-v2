@@ -361,13 +361,14 @@ func (a *api) showRoom(ctx context.Context, me member, x *room, now int64, chang
 			out.Moments = append(out.Moments, m)
 		}
 	}
+	rare := a.picks(ctx)
 	for _, m := range x.Members {
 		p, ok := people[m.ID]
 		// Two guests may have blocked each other. Neither should see the other.
 		if !ok || rels[m.ID].blocked() {
 			continue
 		}
-		out.Members = append(out.Members, roomPerson{a.describe(viewer, p, rels[m.ID]), m.state(now)})
+		out.Members = append(out.Members, roomPerson{describe(viewer, p, rels[m.ID], rare), m.state(now)})
 	}
 	return out, nil
 }

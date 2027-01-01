@@ -11,7 +11,7 @@ import (
 )
 
 func TestConnectSpotify(t *testing.T) {
-	a := &api{db: testDatabase(t), spotify: testSpotifyClient(t), weights: [3]float64{35, 35, 15}, verify: func(_ context.Context, s string) (identity, error) { return identity{s, true}, nil }}
+	a := &api{db: testDatabase(t), spotify: testSpotifyClient(t), verify: func(_ context.Context, s string) (identity, error) { return identity{s, true}, nil }}
 	call := func(user, method, path, body string, code int) (p profile, raw string) {
 		t.Helper()
 		w := httptest.NewRecorder()

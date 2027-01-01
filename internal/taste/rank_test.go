@@ -10,14 +10,13 @@ import (
 )
 
 func TestScoreHoldsBackShortLists(t *testing.T) {
-	w := [3]float64{35, 35, 15}
 	same := func(n int) int {
 		list := []string{}
 		for i := range n {
 			list = append(list, fmt.Sprint("Artist ", i))
 		}
 		p := profile{Tags: map[string][]string{"artists": list}}
-		score, _ := match(p, p, w)
+		score, _ := match(p, p, nil)
 		return score
 	}
 	if one, two, ten := same(1), same(2), same(10); one != 50 || two != 67 || ten != 91 {
