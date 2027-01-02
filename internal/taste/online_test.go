@@ -1,6 +1,7 @@
 package taste
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -172,5 +173,52 @@ func TestPresenceChanges(t *testing.T) {
 	next := ask("/changes?seen=" + first.Mark + "&friends=" + first.Friends)
 	if took := time.Since(began); took < 200*time.Millisecond || took > time.Second || !next.Online[tala.ID] || next.Mark != first.Mark {
 		t.Fatal(took, next)
+	}
+}
+
+// Without /live, putting the app away is still news at once.
+func TestAway(t *testing.T) {
+	a := &api{verify: func(_ context.Context, s string) (identity, error) { return identity{s, true}, nil }}
+	h := swapHarness{t, a}
+	f, unfollow := a.follow("tala")
+	defer unfollow()
+	f.friends = map[string]string{"ari": "1"}
+	<-f.news
+	hear := func(want bool) {
+		t.Helper()
+		select {
+		case <-f.news:
+		case <-time.After(time.Second):
+			t.Fatal("not told")
+		}
+		if a.online("ari") != want {
+			t.Fatal("online should be", want)
+		}
+	}
+	wait := func(app string) chan bool {
+		done := make(chan bool)
+		mark := a.mark("ari")
+		go func() {
+			h.call("ari", "GET", "/changes?app="+app+"&seen="+mark, nil, 200)
+			close(done)
+		}()
+		return done
+	}
+	one := wait("one")
+	hear(true)
+	h.call("ari", "POST", "/away?app=two", nil, 200)
+	if !a.online("ari") {
+		t.Fatal("another phone said goodbye")
+	}
+	h.call("ari", "POST", "/away?app=one", nil, 200)
+	hear(false)
+	<-one
+	// Said between two questions.
+	h.call("ari", "GET", "/changes?app=one", nil, 200)
+	hear(true)
+	h.call("ari", "POST", "/away?app=one", nil, 200)
+	hear(false)
+	if len(a.byes) != 0 {
+		t.Fatal("kept", a.byes)
 	}
 }

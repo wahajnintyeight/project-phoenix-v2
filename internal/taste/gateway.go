@@ -45,6 +45,7 @@ type api struct {
 	listeners         map[string]map[chan bool]bool
 	gone              map[string]time.Time // cut off, but may be back
 	fans              map[*fan]bool
+	byes              map[string]chan bool // by uid and app
 	signals           map[string]int64
 	watchers          map[string]map[held]bool
 	counts            map[string]int
@@ -228,6 +229,12 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/changes" && r.Method == "GET" {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(a.changes(r, user.uid))
+		return
+	}
+	if r.URL.Path == "/away" && r.Method == "POST" {
+		a.away(user.uid, r.URL.Query().Get("app"))
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, "true")
 		return
 	}
 	limit := int64(32768)

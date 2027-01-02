@@ -108,6 +108,49 @@ func (a *api) left(uid string, goodbye bool) {
 	})
 }
 
+// untilBye lets the app behind a /changes end it with a goodbye. It names
+// itself, so another phone of the same member stays online.
+func (a *api) untilBye(uid, app string) (chan bool, func() bool) {
+	bye := make(chan bool, 1)
+	if app == "" {
+		return bye, func() bool { return false }
+	}
+	key := uid + " " + app
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.byes == nil {
+		a.byes = map[string]chan bool{}
+	}
+	a.byes[key] = bye
+	// Whether it was said after the answer was on its way.
+	return bye, func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if a.byes[key] == bye {
+			delete(a.byes, key)
+		}
+		return len(bye) > 0
+	}
+}
+
+// away is an app without /live saying goodbye as it is put away.
+func (a *api) away(uid, app string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if bye := a.byes[uid+" "+app]; bye != nil {
+		select {
+		case bye <- true:
+		default:
+		}
+		return
+	}
+	// Between two questions.
+	if _, back := a.gone[uid]; back && len(a.listeners[uid]) == 0 {
+		delete(a.gone, uid)
+		a.moved(uid)
+	}
+}
+
 // here tells whether a member is online. Callers hold a.mu.
 func (a *api) here(uid string) bool {
 	_, back := a.gone[uid]

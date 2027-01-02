@@ -159,8 +159,13 @@ func (a *api) mark(uid string) string {
 // it also says who is online, and answers when that changes.
 func (a *api) changes(r *http.Request, uid string) any {
 	news, stop := a.listener(uid)
-	defer stop(false)
 	q := r.URL.Query()
+	goodbye := false
+	bye, over := a.untilBye(uid, q.Get("app"))
+	defer func() {
+		goodbye = over() || goodbye
+		stop(goodbye)
+	}()
 	var friends map[string]bool
 	var moves chan bool
 	look := func() {}
@@ -186,6 +191,7 @@ func (a *api) changes(r *http.Request, uid string) any {
 		case <-timer.C:
 		case <-news:
 		case <-moves:
+		case goodbye = <-bye:
 		}
 		look()
 	}
