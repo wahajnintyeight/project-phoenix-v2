@@ -3,6 +3,7 @@ package taste
 import (
 	"context"
 	"sort"
+	"time"
 
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo/options"
@@ -15,6 +16,8 @@ type chat struct {
 	Last *event
 	// Counted up to 100.
 	Unread int64
+	// Has the app open. Only friends are ever told.
+	Online bool
 }
 
 // chats lists every friend, newest conversation first and silent ones last.
@@ -79,9 +82,11 @@ func (a *api) chats(ctx context.Context, me profile, rels map[string]relation) (
 		found[l.ID] = chat{Last: &l.Last, Unread: counts[i]}
 	}
 	rare := a.picks(ctx)
+	now := time.Now()
 	for _, m := range members {
 		row := found[m.ID]
 		row.Person = describe(me, m, rels[m.ID], rare)
+		row.Online = a.online(m.UID, now)
 		out = append(out, row)
 	}
 	sort.SliceStable(out, func(i, j int) bool {

@@ -43,6 +43,7 @@ type api struct {
 	rarityAt          time.Time
 	mu                sync.Mutex
 	listeners         map[string]map[chan bool]bool
+	gone              map[string]time.Time // when a member was last here
 	signals           map[string]int64
 	watchers          map[string]map[held]bool
 	counts            map[string]int

@@ -17,6 +17,8 @@ const (
 	// Well under roomHere, because asking is also how a member stays present.
 	roomHold    = 8 * time.Second
 	changesHold = 12 * time.Second
+	// A dropped connection or the gap between two questions is not leaving.
+	onlineGrace = 30 * time.Second
 )
 
 // held is a room another member just saved, or nil to read it again.
@@ -135,8 +137,36 @@ func (a *api) listener(uid string) (chan bool, func()) {
 		delete(a.listeners[uid], ch)
 		if len(a.listeners[uid]) == 0 {
 			delete(a.listeners, uid)
+			a.left(uid, time.Now())
 		}
 	}
+}
+
+// left remembers when a member's last connection ended, and forgets everyone
+// who has been gone for long enough. Callers hold a.mu.
+func (a *api) left(uid string, now time.Time) {
+	if a.gone == nil {
+		a.gone = map[string]time.Time{}
+	}
+	for id, at := range a.gone {
+		if now.Sub(at) >= onlineGrace {
+			delete(a.gone, id)
+		}
+	}
+	a.gone[uid] = now
+}
+
+// online tells whether a member has the app open. Apps keep /live or /changes
+// going only while they are in front. Nothing is stored, and only this
+// process knows, like the signals.
+func (a *api) online(uid string, now time.Time) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.listeners[uid]) > 0 {
+		return true
+	}
+	at, ok := a.gone[uid]
+	return ok && now.Sub(at) < onlineGrace
 }
 
 // Marks from before a restart never match.
