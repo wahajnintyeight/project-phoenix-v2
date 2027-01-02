@@ -43,7 +43,8 @@ type api struct {
 	rarityAt          time.Time
 	mu                sync.Mutex
 	listeners         map[string]map[chan bool]bool
-	gone              map[string]time.Time // when a member was last here
+	gone              map[string]time.Time // cut off, but may be back
+	fans              map[*fan]bool
 	signals           map[string]int64
 	watchers          map[string]map[held]bool
 	counts            map[string]int
@@ -317,6 +318,10 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case "message", "read", "message-reaction", "message-delete", "block", "pass":
 			a.queueChatNotice(user.uid, notice.Peer)
 		}
+		switch notice.Kind {
+		case "connect", "pass", "block":
+			a.refriend(user.uid, peer)
+		}
 		a.signal(user.uid)
 		if peer != "" {
 			a.signal(peer)
@@ -354,20 +359,32 @@ func (a *api) live(w http.ResponseWriter, r *http.Request, uid, token string) {
 	}
 	defer c.Close()
 	ch, stop := a.listener(uid)
-	defer stop()
-	done := make(chan bool)
+	goodbye := false
+	defer func() { stop(goodbye) }()
+	// Apps from before this expect nothing but "sync".
+	var moves chan bool
+	var friends *fan
+	var told presence
+	if r.URL.Query().Has("friends") {
+		f, unfollow := a.follow(uid)
+		defer unfollow()
+		friends, moves = f, f.news
+	}
+	done := make(chan bool, 1)
+	// A phone that lost its network says nothing, so it is missed by this.
+	const silence = 25 * time.Second
 	go func() {
-		defer close(done)
 		c.SetReadLimit(256)
-		c.SetReadDeadline(time.Now().Add(time.Minute))
-		c.SetPongHandler(func(string) error { return c.SetReadDeadline(time.Now().Add(time.Minute)) })
+		c.SetReadDeadline(time.Now().Add(silence))
+		c.SetPongHandler(func(string) error { return c.SetReadDeadline(time.Now().Add(silence)) })
 		for {
 			if _, _, e := c.ReadMessage(); e != nil {
+				done <- websocket.IsCloseError(e, websocket.CloseNormalClosure, websocket.CloseGoingAway, websocket.CloseNoStatusReceived)
 				return
 			}
 		}
 	}()
-	tick := time.NewTicker(25 * time.Second)
+	tick := time.NewTicker(10 * time.Second)
 	defer tick.Stop()
 	check := time.NewTicker(4 * time.Minute)
 	defer check.Stop()
@@ -378,8 +395,21 @@ func (a *api) live(w http.ResponseWriter, r *http.Request, uid, token string) {
 	}
 	for {
 		select {
-		case <-done:
+		case goodbye = <-done:
 			return
+		case <-moves:
+			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+			now, e := a.statuses(ctx, friends)
+			cancel()
+			if e != nil {
+				return // The app connects again and gets the full picture.
+			}
+			if news, any := told.changed(now); any {
+				c.SetWriteDeadline(time.Now().Add(4 * time.Second))
+				if c.WriteJSON(news) != nil {
+					return
+				}
+			}
 		case <-check.C:
 			if _, e := verify(r.Context(), token); e != nil {
 				return

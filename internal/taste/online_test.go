@@ -2,65 +2,175 @@ package taste
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 func TestOnline(t *testing.T) {
-	a, now := &api{}, time.Now()
-	if a.online("ari", now) {
+	a := &api{}
+	if a.online("ari") {
 		t.Fatal("online before connecting")
 	}
+	f, unfollow := a.follow("tala")
+	f.friends = map[string]string{"ari": "1"}
+	<-f.news
+	told := func() bool {
+		select {
+		case <-f.news:
+			return true
+		default:
+			return false
+		}
+	}
 	_, first := a.listener("ari")
+	if !a.online("ari") || !told() {
+		t.Fatal("arriving is news")
+	}
 	_, second := a.listener("ari")
-	first()
-	if !a.online("ari", now.Add(time.Hour)) {
-		t.Fatal("offline with a connection still open")
+	first(true)
+	if !a.online("ari") || told() {
+		t.Fatal("one connection of two is not leaving")
 	}
-	second()
-	if !a.online("ari", time.Now()) {
-		t.Fatal("offline as soon as the connection dropped")
+	second(true)
+	if a.online("ari") || !told() {
+		t.Fatal("goodbye counts at once")
 	}
-	if a.online("ari", time.Now().Add(onlineGrace)) {
-		t.Fatal("online long after leaving")
+	// Cut off and back in time: nobody notices.
+	_, third := a.listener("ari")
+	told()
+	third(false)
+	if !a.online("ari") || told() {
+		t.Fatal("being cut off is not leaving yet")
 	}
-	a.left("tala", time.Now().Add(onlineGrace))
-	if len(a.gone) != 1 {
-		t.Fatal("kept someone who left long ago", a.gone)
+	_, fourth := a.listener("ari")
+	if told() {
+		t.Fatal("coming back is not news")
+	}
+	fourth(false)
+	select {
+	case <-f.news:
+	case <-time.After(onlineGrace + 2*time.Second):
+		t.Fatal("never told that they left")
+	}
+	if a.online("ari") || len(a.gone) != 0 {
+		t.Fatal("still here", a.gone)
+	}
+	unfollow()
+	if len(a.fans) != 0 {
+		t.Fatal("fan kept")
 	}
 }
 
-func TestChatsOnline(t *testing.T) {
+// Friends hear about each other over /live, at once and only friends do.
+func TestPresence(t *testing.T) {
 	h := newSwapHarness(t)
-	ari, tala := h.member("ari"), h.member("tala")
-	h.member("zed")
+	ari, tala, zed := h.member("ari"), h.member("tala"), h.member("zed")
 	h.call("ari", "POST", "/action", action{Peer: tala.ID, Kind: "connect"}, 200)
 	h.call("tala", "POST", "/action", action{Peer: ari.ID, Kind: "connect"}, 200)
 	h.call("zed", "POST", "/action", action{Peer: ari.ID, Kind: "connect"}, 200)
-	online := func() bool {
+	server := httptest.NewServer(h.a)
+	defer server.Close()
+	dial := func(uid, query string) *websocket.Conn {
 		t.Helper()
-		var list []chat
-		if err := json.Unmarshal(h.call("ari", "GET", "/chats", nil, 200), &list); err != nil {
+		c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/live"+query, http.Header{"Authorization": {"Bearer " + uid}})
+		if err != nil {
 			t.Fatal(err)
 		}
-		if len(list) != 1 || list[0].Person.ID != tala.ID {
-			t.Fatal("only friends belong here", list)
+		return c
+	}
+	bye := func(c *websocket.Conn) {
+		c.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
+		c.Close()
+	}
+	// The next word about friends, and how long it took. Syncs are skipped.
+	hear := func(c *websocket.Conn, want map[string]bool) time.Duration {
+		t.Helper()
+		began := time.Now()
+		c.SetReadDeadline(began.Add(3 * time.Second))
+		for {
+			_, data, err := c.ReadMessage()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var p presence
+			if json.Unmarshal(data, &p) != nil {
+				continue
+			}
+			if !reflect.DeepEqual(p.Online, want) {
+				t.Fatal("heard", p.Online, "want", want)
+			}
+			return time.Since(began)
 		}
-		return list[0].Online
 	}
-	if online() {
-		t.Fatal("online without the app open")
+	mine := dial("ari", "?friends=1")
+	defer mine.Close()
+	hear(mine, map[string]bool{tala.ID: false})
+	// Zed only asked to connect, so the next word is still about Tala.
+	stranger := dial("zed", "?friends=1")
+	defer stranger.Close()
+	hear(stranger, map[string]bool{})
+	theirs := dial("tala", "")
+	on := hear(mine, map[string]bool{tala.ID: true})
+	var list []chat
+	json.Unmarshal(h.call("ari", "GET", "/chats", nil, 200), &list)
+	if len(list) != 1 || !list[0].Online {
+		t.Fatal("the list disagrees", list)
 	}
-	h.call("tala", "GET", "/changes", nil, 200)
-	h.call("zed", "GET", "/changes", nil, 200)
-	if !online() {
-		t.Fatal("offline with the app open")
+	bye(theirs)
+	off := hear(mine, map[string]bool{tala.ID: false})
+	t.Log("online after", on, "offline after", off)
+	if on > 500*time.Millisecond || off > 500*time.Millisecond {
+		t.Fatal("too slow", on, off)
 	}
-	// Someone who only asked to connect is not reported to anyone.
-	for _, path := range []string{"/requests", "/connections", "/people"} {
-		if strings.Contains(string(h.call("ari", "GET", path, nil, 200)), "Online") {
-			t.Fatal(path, "tells who is online")
+	// A new friend shows without connecting again, a blocked one goes quiet.
+	h.call("ari", "POST", "/action", action{Peer: zed.ID, Kind: "connect"}, 200)
+	hear(mine, map[string]bool{zed.ID: true})
+	hear(stranger, map[string]bool{ari.ID: true})
+	h.call("zed", "POST", "/action", action{Peer: ari.ID, Kind: "block"}, 200)
+	bye(stranger)
+	theirs = dial("tala", "")
+	defer theirs.Close()
+	hear(mine, map[string]bool{tala.ID: true})
+}
+
+// The same over /changes, for phones that cannot open /live.
+func TestPresenceChanges(t *testing.T) {
+	h := newSwapHarness(t)
+	ari, tala := h.member("ari"), h.member("tala")
+	h.call("ari", "POST", "/action", action{Peer: tala.ID, Kind: "connect"}, 200)
+	h.call("tala", "POST", "/action", action{Peer: ari.ID, Kind: "connect"}, 200)
+	type reply struct {
+		Mark, Friends string
+		Online        map[string]bool
+	}
+	ask := func(path string) (v reply) {
+		t.Helper()
+		if err := json.Unmarshal(h.call("ari", "GET", path, nil, 200), &v); err != nil {
+			t.Fatal(err)
 		}
+		return v
+	}
+	if v := ask("/changes"); v.Online != nil {
+		t.Fatal("nobody asked", v)
+	}
+	first := ask("/changes?seen=&friends=")
+	if on, ok := first.Online[tala.ID]; !ok || on {
+		t.Fatal(first)
+	}
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		_, stop := h.a.listener("tala")
+		t.Cleanup(func() { stop(true) })
+	}()
+	began := time.Now()
+	next := ask("/changes?seen=" + first.Mark + "&friends=" + first.Friends)
+	if took := time.Since(began); took < 200*time.Millisecond || took > time.Second || !next.Online[tala.ID] || next.Mark != first.Mark {
+		t.Fatal(took, next)
 	}
 }
